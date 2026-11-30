@@ -116,7 +116,7 @@ BOARD = cv2.aruco.CharucoBoard(
     cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_50),
 )
 MIN_BOARD_SPAN = 4  # a valid view: inner corners spanning >= 4 x 4 (16 corners)
-LENS_FOCAL_MM = 25.0  # nominal focal length of the lens
+LENS_FOCAL_MM = 16.0  # nominal focal length of the lens (was 25 mm until 2026-12-01)
 SUPER_PIXEL_MM = 2 * 0.00345  # 2 x 2 pixels of 3.45 um (acA4112-30umPOL)
 NOMINAL_FOCAL_PX = LENS_FOCAL_MM / SUPER_PIXEL_MM
 FREE_CENTRE_IMAGES = 5  # from this many images on, the image centre is fitted
