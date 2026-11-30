@@ -7,6 +7,7 @@ the GUI test drives the same steps through the tab.
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -98,6 +99,29 @@ def test_calibration_tab_runs_the_steps(cylinder_geometry, truth, tmp_path):
         tab.save()
         cal = dataset.read_calibration(tmp_path / "bundle")
         assert cal.touch_down_deg == 74 and len(cal.crop_polygon) == 3
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_crop_polygon_is_drawn_as_one_closed_outline(cylinder_geometry, tmp_path):
+    app = QApplication.instance() or QApplication([])
+    store = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    win = MainWindow(ReplayCamera(cylinder_geometry[0].folder, loop=True), store)
+    try:
+        tab = win.calibration
+        tab.load_images(IMAGES)  # shows the first marker image
+
+        def outlines():
+            return [line for line in tab.ax.lines if line.get_color() == "tab:orange"]
+
+        for x, y in [(300, 500), (1700, 500), (1700, 1000), (300, 1000)]:
+            tab._click(SimpleNamespace(inaxes=tab.ax, xdata=x, ydata=y))
+        assert len(tab.session.crop_polygon) == 4
+        (outline,) = outlines()  # one outline, not one per tap
+        np.testing.assert_array_equal(outline.get_xdata(), [300, 1700, 1700, 300, 300])
+        tab.clear_polygon()
+        assert not outlines()
     finally:
         win.close()
         app.processEvents()
