@@ -1,5 +1,6 @@
 """STEP import (slice 2): the mandrel mesh keeps only the outer surface."""
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -22,3 +23,20 @@ def test_joint_between_banana_segments_is_dropped():
     assert not joint.any()
     np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-6)
     assert centres[:, 2].min() < -195  # the bulge bottom (z = -200) is there
+
+
+def test_step_import_works_in_a_worker_thread():
+    # The processing station solves calibration jobs in a worker thread.
+    result = {}
+
+    def run():
+        try:
+            result["mesh"] = step_to_mesh(STEP, mesh_size=40.0)
+        except Exception as error:  # noqa: BLE001 (reported by the assertion)
+            result["error"] = error
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join()
+    assert "error" not in result, result.get("error")
+    assert len(result["mesh"][1]) > 0

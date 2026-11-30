@@ -16,7 +16,7 @@ def step_to_mesh(step_file, keep=lambda name, bbox: True, mesh_size=4.0):
 
     `keep(name, bbox)` selects volumes (bbox = xmin, ymin, zmin, xmax, ymax, zmax).
     """
-    gmsh.initialize()
+    gmsh.initialize(interruptible=False)  # no Ctrl+C handler: runs in worker threads
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.occ.importShapes(str(step_file))
