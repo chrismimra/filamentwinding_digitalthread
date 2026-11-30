@@ -574,10 +574,16 @@ class CalibrationTab(QWidget):
             self.show_image(self.session.marker_images[0], "markers")
 
     def _draw_polygon(self):
+        """One closed outline of the crop polygon, replaced at every tap."""
+        for line in self.ax.lines:
+            if line.get_gid() == "crop polygon":
+                line.remove()
         polygon = self.session.crop_polygon
         if polygon is not None:
             closed = np.vstack([polygon, polygon[:1]])
-            self.ax.plot(closed[:, 0], closed[:, 1], "-o", color="tab:orange")
+            self.ax.plot(
+                closed[:, 0], closed[:, 1], "-o", color="tab:orange", gid="crop polygon"
+            )
         self.canvas.draw_idle()
 
     @reported
