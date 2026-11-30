@@ -206,6 +206,9 @@ def detect_markers(image):
     """ArUco markers in an 8-bit image -> {id: (4, 2) corners in ArUco order}."""
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    # Markers appear about 150 px wide: thresholding windows up to 53 px (OpenCV:
+    # 23) keep a marker's white surround whole on a shaded or jointed surface.
+    params.adaptiveThreshWinSizeMax = 53
     detector = cv2.aruco.ArucoDetector(
         cv2.aruco.getPredefinedDictionary(DICTIONARY), params
     )
