@@ -404,8 +404,19 @@ PATH_HEADER = "Point number,X-coordinate (mm),Y-coordinate (mm),Z-coordinate (mm
 
 
 def read_path(file) -> np.ndarray:
-    """Tow placement file: CSV with point number and X, Y, Z in mm -> (n, 3)."""
-    return np.loadtxt(file, delimiter=",", skiprows=1, usecols=(1, 2, 3), ndmin=2)
+    """Tow placement file -> points (n, 3) in mm, STEP frame.
+
+    Either the tow-file format (header, then Point number, X, Y, Z) or plain
+    X, Y, Z rows (header optional). Rows that are not all numbers (a header,
+    ",,," left by a spreadsheet) are skipped.
+    """
+    rows = np.genfromtxt(file, delimiter=",", ndmin=2)
+    rows = rows[~np.isnan(rows).any(axis=1)]
+    if rows.shape[1] == 3:
+        return rows
+    if rows.shape[1] == 4:
+        return rows[:, 1:4]
+    raise ValueError(f"{file}: expected X, Y, Z or Point number, X, Y, Z columns")
 
 
 def write_path(file, points: np.ndarray):
