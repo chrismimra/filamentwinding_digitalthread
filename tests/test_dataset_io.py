@@ -63,3 +63,17 @@ def test_crop_polygon_round_trip_and_default(tmp_path):
     cal.crop_polygon = None
     dataset.write_calibration(tmp_path / "b", cal)
     assert dataset.read_calibration(tmp_path / "b").crop_polygon is None
+
+
+def test_tow_file_with_point_numbers_or_plain_xyz(tmp_path):
+    numbered = tmp_path / "numbered.csv"
+    numbered.write_text(
+        "Point number,X-coordinate (mm),Y-coordinate (mm),Z-coordinate (mm)\n"
+        "0,1.5,2.5,3.5\n1,4.5,5.5,6.5\n,,,\n",
+        encoding="utf-8",
+    )
+    plain = tmp_path / "plain.csv"
+    plain.write_text("1.5,2.5,3.5\n4.5,5.5,6.5\n", encoding="utf-8")
+    expected = [[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]]
+    np.testing.assert_array_equal(dataset.read_path(numbered), expected)
+    np.testing.assert_array_equal(dataset.read_path(plain), expected)
