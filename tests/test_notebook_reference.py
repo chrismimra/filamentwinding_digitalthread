@@ -21,7 +21,7 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
-from digital_thread.planning import spine
+from digital_thread.planning import curvature, spine
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
 PLANNING = NOTEBOOK.with_name("02_PathPlanningNotebook.ipynb")
@@ -169,3 +169,19 @@ def test_spine_matches_notebook():
     for a, b in zip(curve(axial), nb_curve(axial), strict=True):
         np.testing.assert_array_equal(a, b)
     assert spine.PLANE_TOL == nb["PLANE_TOL"]
+
+
+def test_curvature_matches_notebook():
+    nb = notebook_cell("# Curvature", PLANNING)
+    vertices, faces = ref.load("torus").mesh()
+    for ours, theirs in zip(
+        curvature.curvature(vertices, faces, 9.0),
+        nb["curvature"](vertices, faces, 9.0),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(ours, theirs)
+    np.testing.assert_array_equal(
+        curvature.gauss_bonnet(vertices, faces, 9.0),
+        nb["gauss_bonnet"](vertices, faces, 9.0),
+    )
+    assert curvature.CHUNK == nb["CHUNK"]

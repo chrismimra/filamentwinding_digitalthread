@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from digital_thread.planning.curvature import curvature
 from digital_thread.planning.spine import spine
 
 TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
@@ -45,11 +46,11 @@ class Surface:
     input_hash: str  # of the mandrel file's bytes, the axis and the settings
     dropped: list = field(default_factory=list)  # dropped CAD surface tags (STEP)
     # Curvature (ticket 4)
-    vertex_normals: np.ndarray | None = None  # (n, 3)
-    face_normals: np.ndarray | None = None  # (m, 3)
-    k1: np.ndarray | None = None  # (m,) concave positive, k1 >= k2
+    vertex_normals: np.ndarray | None = None  # (n, 3) Fu et al. 2017 eq. 14
+    face_normals: np.ndarray | None = None  # (m, 3) unit, of the planar faces
+    k1: np.ndarray | None = None  # (m,) 1/mm, concave positive, k1 >= k2
     k2: np.ndarray | None = None  # (m,)
-    d1: np.ndarray | None = None  # (m, 3) first principal direction
+    d1: np.ndarray | None = None  # (m, 3) first principal direction, in the face
     # Spine (ticket 3)
     spine_stations: np.ndarray | None = None  # (s,) axial coordinate
     spine_centroids: np.ndarray | None = None  # (s, 3)
@@ -87,6 +88,8 @@ def build_surface(
     Only the faces a tow can touch are kept (visibility test: most rays in a cone
     about the outward normal escape); on STEP whole CAD surfaces are kept or
     dropped, by area majority of their faces, and the dropped ones are listed.
+    Normals, principal curvatures (quadric fit within the fit radius) and the
+    spine are computed on the winding surface.
     `axis` is (point, direction) or the folder of a calibration bundle (its
     `calibration.json` gives `axis_point` and `axis_dir`). `r_nonwind` is the
     radius of the non-wind cylinder around the axis (None: no non-wind area).
@@ -117,6 +120,7 @@ def build_surface(
     vertices, faces = _compact(vertices, faces[keep])
 
     nonwind = _nonwind(vertices, faces, point, direction, r_nonwind)
+    vertex_normals, face_normals, k1, k2, d1 = curvature(vertices, faces, fit_radius)
     stations, centroids, tangents, face_tangents, face_section = spine(
         vertices, faces, point, direction, station_spacing
     )
@@ -130,6 +134,11 @@ def build_surface(
         settings=settings,
         input_hash=_input_hash(mandrel_file, point, direction, settings),
         dropped=dropped,
+        vertex_normals=vertex_normals,
+        face_normals=face_normals,
+        k1=k1,
+        k2=k2,
+        d1=d1,
         spine_stations=stations,
         spine_centroids=centroids,
         spine_tangents=tangents,

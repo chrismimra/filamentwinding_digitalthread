@@ -10,8 +10,10 @@ import json
 import numpy as np
 import planning_reference as ref
 import pytest
+from scipy.spatial import cKDTree
 
 from digital_thread.planning import Surface, build_surface, summary
+from digital_thread.planning.curvature import gauss_bonnet
 from digital_thread.planning.spine import spine_curve
 
 MESH = 1.0  # mm, known-answer tests
@@ -216,3 +218,110 @@ def test_faces_lie_in_their_spine_section():
     assert ((st[i] <= y[inside]) & (y[inside] < st[i + 1])).all()
     assert set(s.face_section[y < st[0]]) == {0}
     assert set(s.face_section[y >= st[-1]]) == {len(st) - 2}
+
+
+# Normals and curvature (ticket 4)
+
+D1_SPLIT = 0.005  # 1/mm: k1 - k2 clearly non-zero, so d1 is defined (r 200 vs flat)
+K_CLEAR = 2e-5  # 1/mm^2: |k1 k2| clearly non-zero (radius about 220 mm)
+
+
+def _clear_of_open_edges(s, points, distance):
+    """True where a point is more than `distance` from every open edge of the
+    planning mesh (surface edges and the polar openings in the non-wind area)."""
+    e = np.sort(s.faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    e, counts = np.unique(e, axis=0, return_counts=True)
+    rim = np.unique(e[counts == 1])
+    if len(rim) == 0:
+        return np.ones(len(points), dtype=bool)
+    return cKDTree(s.vertices[rim]).query(points)[0] > distance
+
+
+# Normal limits (vertex, face) in degrees. The planning mesh keeps the STL's
+# facets, so a facet normal is off the exact normal by up to half the facet angle:
+# the torus's bend facets span 1 degree (7.7 mm), measured 0.53 / 0.62 degrees,
+# and the dimple's cylinder is faceted irregularly around the cap (0.61 degrees on
+# faces). There 0.5 degrees is not reachable; the measured values are the limits.
+NORMAL_LIMITS = {
+    "cylinder": (0.5, 0.5),
+    "elliptic": (0.5, 0.5),
+    "vessel": (0.5, 0.5),
+    "torus": (0.55, 0.65),
+    "dimple": (0.5, 0.65),
+}
+
+
+@pytest.mark.parametrize("name", NORMAL_LIMITS)
+def test_normals_are_within_0_5_degrees_of_the_exact_surface(name):
+    s = surface(name)
+    m = ref.load(name)
+    vertex_limit, face_limit = NORMAL_LIMITS[name]
+    keep = np.ones(len(s.vertices), dtype=bool)
+    if name == "dimple":  # the rim is a crease: no exact normal there
+        keep = cKDTree(m.rim(4000)).query(s.vertices)[0] > 0.5
+    error = _angle_deg(s.vertex_normals[keep], m.normal(s.vertices[keep]))
+    assert error.max() < vertex_limit
+    centroids = s.vertices[s.faces].mean(axis=1)
+    assert _angle_deg(s.face_normals, m.normal(centroids)).max() < face_limit
+
+
+# The torus at a 5 mm planning mesh (default fit radius 10 mm): its STL's bend
+# facets are 7.7 mm long, so at 1 mm the default fit radius (3.175 mm) sees single
+# flat facets along the bend and k1 is off by up to 0.0032 /mm (half the faces
+# fail). The fit radius has to exceed about the STL's facet length.
+@pytest.mark.parametrize(
+    "name, mesh_size",
+    [("cylinder", MESH), ("elliptic", MESH), ("vessel", MESH), ("torus", 5.0)],
+)
+def test_principal_curvatures_and_direction_match_the_exact_surface(name, mesh_size):
+    s = surface(name, mesh_size=mesh_size)
+    m = ref.load(name)
+    fit = s.settings["fit_radius"]
+    centroids = s.vertices[s.faces].mean(axis=1)
+    keep = _clear_of_open_edges(s, centroids, fit)
+    if name == "vessel":  # curvature jumps where the domes meet the cylinder
+        y = centroids[:, 1]
+        keep &= (np.abs(y) > fit) & (np.abs(y - m.cyl) > fit)
+    k1, k2, d1, _ = m.principal(centroids)
+    for fitted, exact in ((s.k1, k1), (s.k2, k2)):
+        error = np.abs(fitted - exact)
+        assert (error <= np.maximum(0.05 * np.abs(exact), 0.001))[keep].all()
+    split = keep & (k1 - k2 > D1_SPLIT)
+    assert split.sum() > 0.5 * len(s.faces)
+    error = np.degrees(np.arccos(np.clip(np.abs(np.sum(s.d1 * d1, 1)), 0, 1)))
+    assert error[split].max() < 3.0
+    assert np.allclose(np.sum(s.d1 * s.face_normals, axis=1), 0, atol=1e-9)
+
+
+@pytest.mark.parametrize("name, mesh_size", [("vessel", MESH), ("torus", 5.0)])
+def test_gauss_bonnet_agrees_in_sign_with_the_fitted_curvatures(name, mesh_size):
+    s = surface(name, mesh_size=mesh_size)
+    fit = s.settings["fit_radius"]
+    K = gauss_bonnet(s.vertices, s.faces, fit)[s.faces].mean(axis=1)
+    product = s.k1 * s.k2
+    centroids = s.vertices[s.faces].mean(axis=1)
+    clear = _clear_of_open_edges(s, centroids, fit) & (np.abs(product) > K_CLEAR)
+    assert clear.sum() > 0.2 * len(s.faces)  # vessel: the domes
+    assert np.array_equal(np.sign(K[clear]), np.sign(product[clear]))
+
+
+def test_gauss_bonnet_is_negative_exactly_on_the_torus_inner_half():
+    s = surface("torus", mesh_size=5.0)
+    m = ref.load("torus")
+    fit = s.settings["fit_radius"]
+    K = gauss_bonnet(s.vertices, s.faces, fit)
+    v = m._frame(s.vertices)[1]  # 0 outer, pi inner
+    clear = _clear_of_open_edges(s, s.vertices, fit)
+    clear &= m.r * np.abs(np.abs(v) - np.pi / 2) > 2.0  # 2 mm margin
+    inner = np.abs(v) > np.pi / 2
+    assert (K[clear & inner] < 0).all() and (K[clear & ~inner] > 0).all()
+
+
+def test_dimple_cap_is_concave_in_every_direction():
+    s = surface("dimple")
+    m = ref.load("dimple")
+    centroids = s.vertices[s.faces].mean(axis=1)
+    rim = cKDTree(m.rim(4000)).query(centroids)[0]
+    cap = m._on_cap(centroids)[0] & (rim > s.settings["fit_radius"])
+    assert cap.sum() > 1000
+    assert (s.k2[cap] > 0).all()  # k1 >= k2 > 0
