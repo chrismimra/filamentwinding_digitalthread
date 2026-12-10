@@ -8,7 +8,11 @@ slot this way).
 
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
-        [--r-nonwind R] [--mesh-size H] [--cache FOLDER]
+        [--r-nonwind R] [--mesh-size H] [--cache FOLDER] [--tow FILE ...]
+
+Tow files (`tows=`, `add_tows`) are snapped to the surface and shown as ribbons of
+tow width; the slider (and the Left/Right keys) steps through their points, each
+file in turn in file order, the ribbons laid so far shown.
 
 Frame and units: the STEP frame of the mandrel, mm. The cell frame (BASE 1) comes
 with the KUKA program (P8a ticket 4).
@@ -18,16 +22,19 @@ import argparse
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyvista as pv
 
-from digital_thread.planning.surface import Surface, build_surface, summary
+from digital_thread import dataset, geometry
+from digital_thread.planning.surface import TOW_WIDTH, Surface, build_surface, summary
 
 CHECKBOX_SIZE = 20  # px
 CHECKBOX_GAP = 6  # px between rows
 INFO_WIDTH = 80  # characters per line of the text panel
 CURVATURE_CMAP = "coolwarm"  # concave positive: red concave, blue convex
+TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "teal")
 
 
 class Layer:
@@ -55,17 +62,22 @@ class Viewer:
     """3D view of a P1 Surface with switchable layers.
 
     `layers` maps name -> Layer. `step(i)` moves through the steps of the path data
-    (tows, KUKA program; later tickets); without path data it does nothing.
+    (tow points; the KUKA program in a later ticket); without path data it does
+    nothing. `tows` are tow files (see `add_tows`), `tow_width` in mm.
     `off_screen=True` renders without a window (tests, screenshots).
     """
 
-    def __init__(self, surface: Surface, off_screen=False):
+    def __init__(
+        self, surface: Surface, tows=(), tow_width=TOW_WIDTH, off_screen=False
+    ):
         self.surface = surface
         self.plotter = pv.Plotter(off_screen=off_screen, notebook=False)
         self.plotter.enable_depth_peeling()
         self.layers: dict[str, Layer] = {}
         self.n_steps = 0  # path data (later tickets) sets the number of steps
         self._steppers = []  # callables step(i) of the layers that move
+        self.slider = None
+        self.tows = []  # per tow file: name, file, points, normals, offset, mesh
         self.mesh = _surface_mesh(surface)
         self._add_surface_layers()
         self.info = self.plotter.add_text(
@@ -74,6 +86,14 @@ class Viewer:
         self.set_info(summary(surface))
         self.plotter.add_axes(viewport=(0.85, 0.0, 1.0, 0.15))
         self.plotter.camera_position = "iso"
+        self.step_text = self.plotter.add_text(
+            "", position="upper_left", font_size=9, color="black"
+        )
+        self.plotter.add_key_event("Right", lambda: self.step(self.current + 1))
+        self.plotter.add_key_event("Left", lambda: self.step(self.current - 1))
+        self.current = 0
+        if len(tows):
+            self.add_tows(tows, tow_width)
 
     # Layer registry ---------------------------------------------------------
 
@@ -135,9 +155,94 @@ class Viewer:
         """Show step i of the path data; a no-op while there is none."""
         if self.n_steps == 0:
             return
-        i = int(np.clip(i, 0, self.n_steps - 1))
+        i = int(np.clip(round(i), 0, self.n_steps - 1))
+        self.current = i
         for stepper in self._steppers:
             stepper(i)
+        if self.slider is not None:
+            self.slider.GetRepresentation().SetValue(i)
+        self.plotter.render()
+
+    def _set_steps(self, n):
+        """Set the number of steps and the slider's range to it."""
+        self.n_steps = n
+        if self.slider is None:
+            self.slider = self.plotter.add_slider_widget(
+                self.step,
+                rng=[0, n - 1],
+                value=n - 1,
+                title="step (Left/Right keys)",
+                fmt="%.0f",
+                pointa=(0.04, 0.86),
+                pointb=(0.44, 0.86),
+                style="modern",
+                interaction_event="always",
+            )
+        else:
+            self.slider.GetRepresentation().SetMaximumValue(n - 1)
+
+    # Tows -------------------------------------------------------------------
+
+    def add_tows(self, files, width=TOW_WIDTH):
+        """Tow files (plain X, Y, Z or Point number, X, Y, Z; STEP frame, mm) as
+        ribbons of `width` (mm), one layer per file. The points are snapped to the
+        surface; the ribbon crosses each point in the tangent plane, perpendicular
+        to the path tangent. The steps run through the points of all files, each
+        in file order; step i shows the ribbons up to point i. Ends at the last
+        step (all tows shown)."""
+        cal = SimpleNamespace(
+            mesh_vertices=self.surface.vertices,
+            mesh_faces=self.surface.faces,
+            mesh_normals=self.surface.vertex_normals,
+        )
+        scene = geometry._scene(cal)
+        if self._step_text not in self._steppers:
+            self._steppers.append(self._step_text)
+        for file in files:
+            file = Path(file)
+            points, normals = geometry.closest_on_mesh(
+                cal, dataset.read_path(file), scene
+            )
+            mesh = tow_ribbon(points, normals, width)
+            faces = mesh.faces.copy()  # all quads, revealed by step
+            colour = TOW_COLOURS[len(self.tows) % len(TOW_COLOURS)]
+            actor = self.plotter.add_mesh(mesh, color=colour, smooth_shading=False)
+            _in_front(actor, 3)
+            name = f"tow {file.stem}"
+            while name in self.layers:
+                name += "'"
+            tow = {
+                "name": name,
+                "file": file,
+                "points": points,
+                "normals": normals,
+                "offset": self.n_steps,  # global step of its first point
+                "mesh": mesh,
+                "faces": faces,
+            }
+            self.tows.append(tow)
+            self.add_layer(name, actor)
+            self._steppers.append(lambda i, tow=tow: self._step_tow(tow, i))
+            self._set_steps(self.n_steps + len(points))
+        self.step(self.n_steps - 1)
+
+    def _step_tow(self, tow, i):
+        """Show the ribbon of `tow` up to global step i (2 quads per segment)."""
+        last = int(np.clip(i - tow["offset"], 0, len(tow["points"]) - 1))
+        mesh = tow["mesh"]
+        n_cells = 2 * last
+        if mesh.n_cells != n_cells:
+            mesh.faces = tow["faces"][: 5 * n_cells]
+
+    def _step_text(self, i):
+        tow = next(t for t in reversed(self.tows) if t["offset"] <= i)
+        k = i - tow["offset"]
+        x, y, z = tow["points"][k]
+        self.step_text.SetText(
+            2,  # upper left
+            f"step {i} / {self.n_steps - 1}\n{tow['name']} point {k}"
+            f"  ({x:.1f}, {y:.1f}, {z:.1f}) mm",
+        )
 
     def show(self, **kwargs):
         """Open the VTK window (also from the notebook; no browser embedding)."""
@@ -226,6 +331,35 @@ def _surface_mesh(surface):
     return mesh
 
 
+def tow_ribbon(points, normals, width):
+    """Ribbon (PolyData of quads) along `points` (n, 3) with unit surface
+    `normals`: three vertices per point (left edge, centre, right edge) across the
+    path in the tangent plane, `width` (mm) apart edge to edge; two quads per
+    segment, in path order (segment j -> cells 2j, 2j + 1)."""
+    points = np.asarray(points, dtype=float)
+    normals = np.asarray(normals, dtype=float)
+    n = len(points)
+    if n < 2:
+        tangent = np.zeros_like(points)
+    else:
+        tangent = np.gradient(points, axis=0)
+    tangent -= np.einsum("ij,ij->i", tangent, normals)[:, None] * normals
+    side = np.cross(normals, tangent)
+    length = np.linalg.norm(side, axis=1, keepdims=True)
+    side = np.divide(side, length, out=np.zeros_like(side), where=length > 0)
+    half = 0.5 * width * side
+    vertices = np.stack([points - half, points, points + half], axis=1).reshape(-1, 3)
+    j = 3 * np.arange(max(n - 1, 0))[:, None]
+    quads = np.concatenate(
+        [
+            np.column_stack([np.full(len(j), 4), j, j + 3, j + 4, j + 1]),
+            np.column_stack([np.full(len(j), 4), j + 1, j + 4, j + 5, j + 2]),
+        ],
+        axis=1,
+    ).reshape(-1, 5)
+    return pv.PolyData(vertices, quads.ravel())
+
+
 def _lines(vertices, edges):
     """Edges (k, 2) as line segments."""
     edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
@@ -243,14 +377,22 @@ def _in_front(actor, level=1):
 
 
 def open_mandrel(
-    mandrel_file, axis, r_nonwind, mesh_size=5, cache=None, off_screen=False
+    mandrel_file,
+    axis,
+    r_nonwind,
+    mesh_size=5,
+    cache=None,
+    tows=(),
+    tow_width=TOW_WIDTH,
+    off_screen=False,
 ):
     """Viewer of a mandrel file (STEP or STL) and its axis: the surface from
-    `build_surface` (loaded from `cache` while its inputs do not change)."""
+    `build_surface` (loaded from `cache` while its inputs do not change), with
+    the tow files `tows`."""
     surface = build_surface(
         mandrel_file, axis, r_nonwind, mesh_size=mesh_size, cache=cache
     )
-    return Viewer(surface, off_screen=off_screen)
+    return Viewer(surface, tows=tows, tow_width=tow_width, off_screen=off_screen)
 
 
 def main(argv=None):
@@ -275,6 +417,15 @@ def main(argv=None):
         help="plan folder for surface.npz (default ./plan)",
     )
     parser.add_argument(
+        "--tow",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="tow file (X,Y,Z or Point number,X,Y,Z), repeatable",
+    )
+    parser.add_argument("--tow-width", type=float, default=TOW_WIDTH, help="mm")
+    parser.add_argument(
         "--screenshot", type=Path, help="render off screen to this PNG, no window"
     )
     args = parser.parse_args(argv)
@@ -291,6 +442,8 @@ def main(argv=None):
         args.r_nonwind,
         mesh_size=args.mesh_size,
         cache=args.cache,
+        tows=args.tow,
+        tow_width=args.tow_width,
         off_screen=args.screenshot is not None,
     )
     if args.screenshot is not None:

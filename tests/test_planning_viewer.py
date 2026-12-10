@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from planning_reference import DATA, surface
 
+from digital_thread import dataset
 from digital_thread.planning import viewer as viewer_module
 from digital_thread.planning.viewer import Viewer
 
@@ -79,3 +80,85 @@ def test_command_line_opens_the_cylinder_offscreen(tmp_path):
     args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
     assert viewer_module.main(args) == 0
     assert png.is_file() and (tmp_path / "surface.npz").is_file()
+
+
+# Tow ribbons --------------------------------------------------------------------
+
+R_CYLINDER = 50.0  # mm
+
+
+def _helix_file(folder, n=200, offset=0.3):
+    """A tow file: helix on the P0 cylinder (r 50 about the Y axis, y 0..400),
+    `offset` mm off the surface so the snapping has something to do."""
+    t = np.linspace(0, 2 * np.pi, n)
+    r = R_CYLINDER + offset
+    points = np.column_stack([r * np.cos(t), np.linspace(50, 350, n), r * np.sin(t)])
+    path = folder / "helix.csv"
+    dataset.write_path(path, points)
+    return path
+
+
+@pytest.fixture
+def tow_view(tmp_path):
+    s = surface("cylinder", None, 5.0)
+    v = Viewer(s, tows=[_helix_file(tmp_path)], tow_width=6.35, off_screen=True)
+    yield v
+    v.plotter.close()
+
+
+def _ribbon(v):
+    """Edge-centre-edge vertex triples (n, 3, 3) of the first tow's ribbon."""
+    return v.tows[0]["mesh"].points.reshape(-1, 3, 3)
+
+
+def test_tow_ribbon_has_tow_width(tow_view):
+    rows = _ribbon(tow_view)
+    width = np.linalg.norm(rows[:, 2] - rows[:, 0], axis=1)
+    np.testing.assert_allclose(width, 6.35, atol=1e-9)
+    # across the path: perpendicular to the path tangent
+    tangent = np.gradient(rows[:, 1], axis=0)
+    cos = np.einsum("ij,ij->i", rows[:, 2] - rows[:, 0], tangent)
+    assert np.all(np.abs(cos) / width / np.linalg.norm(tangent, axis=1) < 1e-6)
+
+
+def test_tow_ribbon_centre_lies_on_the_surface(tow_view):
+    centre = _ribbon(tow_view)[:, 1]  # the file is 0.3 mm off the surface
+    _, closest = tow_view.mesh.find_closest_cell(centre, return_closest_point=True)
+    assert np.linalg.norm(centre - closest, axis=1).max() < 1e-4  # on the mesh
+    r = np.linalg.norm(centre[:, [0, 2]], axis=1)
+    assert np.abs(r - R_CYLINDER).max() < 0.01  # and on the cylinder (measured 0.002)
+
+
+def test_stepping_reveals_the_ribbon_up_to_the_point(tow_view):
+    v = tow_view
+    assert v.n_steps == 200 and v.layers["tow helix"].visible
+    assert v.slider.GetRepresentation().GetMaximumValue() == 199
+    assert v.tows[0]["mesh"].n_cells == 2 * 199  # opens with all tows laid
+    for i in (0, 1, 50, 199):
+        v.step(i)
+        assert v.tows[0]["mesh"].n_cells == 2 * i
+        assert v.slider.GetRepresentation().GetValue() == i
+    v.step(500)  # clipped to the last point
+    assert v.tows[0]["mesh"].n_cells == 2 * 199
+
+
+def test_several_tow_files_step_in_turn(tmp_path):
+    a = _helix_file(tmp_path, n=10)
+    b = tmp_path / "second.csv"
+    b.write_text(a.read_text())
+    v = Viewer(surface("cylinder", None, 5.0), tows=[a, b], off_screen=True)
+    assert v.n_steps == 20 and {"tow helix", "tow second"} <= set(v.layers)
+    v.step(12)
+    assert [t["mesh"].n_cells for t in v.tows] == [2 * 9, 2 * 2]
+    v.step(3)
+    assert [t["mesh"].n_cells for t in v.tows] == [2 * 3, 0]
+    v.plotter.close()
+
+
+def test_command_line_takes_tow_files(tmp_path):
+    png = tmp_path / "view.png"
+    args = [str(DATA / "cylinder" / "mesh.stl"), "--axis", "0", "0", "0", "0", "1"]
+    args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
+    args += ["--tow", str(_helix_file(tmp_path))]
+    assert viewer_module.main(args) == 0
+    assert png.is_file()
