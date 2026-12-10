@@ -6,6 +6,7 @@ the planned tow edges (+- tow width / 2 around the planned path) drawn last.
 
 import numpy as np
 
+from digital_thread.forward_model import cos_incidence
 from digital_thread.mapping import flat_coordinates, flatten
 
 BACKGROUND = (255, 255, 255)
@@ -15,8 +16,24 @@ PLANNED_COLOUR = (20, 60, 200)
 EDGE_SAMPLES = 10  # edge points per path step, so the drawn edge is continuous
 
 
-def planned_edges(planned, k, cal, geo, tow_width_mm):
-    """Flattened-image (row, col) cells of the planned tow edges of revolution k."""
+def observed_cells(cal, geo, incidence_limit_deg):
+    """Flattened-image cells the camera observes: on the mesh, inside the crop
+    polygon and within the incidence limit."""
+    hit = ~np.isnan(geo.point[..., 0])
+    ok = np.zeros(hit.shape, dtype=np.float32)
+    cos_i = cos_incidence(
+        geo.point[hit].astype(np.float64),
+        geo.normal[hit].astype(np.float64),
+        cal.R,
+        cal.t,
+    )
+    ok[hit] = cos_i >= np.cos(np.radians(incidence_limit_deg))
+    return flatten(ok, geo) == 1
+
+
+def planned_edges(planned, k, cal, geo, tow_width_mm, observed=None):
+    """Flattened-image (row, col) cells of the planned tow edges of revolution k,
+    within `observed` (bool grid; default: all surface the camera sees)."""
     sel = planned.revolution == k
     path, normal = planned.point[sel], planned.normal[sel]
     if len(path) < 2:
@@ -45,15 +62,19 @@ def planned_edges(planned, k, cal, geo, tow_width_mm):
         & (cells[:, 1] >= 0)
         & (cells[:, 1] < gw)
     )
-    return cells[inside]
+    cells = cells[inside]
+    if observed is None:
+        observed = geo.flat_pixel >= 0
+    return cells[observed[cells[:, 0], cells[:, 1]]]
 
 
-def overlay_image(fibre, tow_cells, planned, k, cal, geo, tow_width_mm):
-    """RGB overlay (uint8) of revolution k in the flattened image."""
+def overlay_image(fibre, tow_cells, planned, k, cal, geo, tow_width_mm, observed=None):
+    """RGB overlay (uint8) of revolution k in the flattened image; the planned
+    edges are drawn within `observed` (see `observed_cells`)."""
     image = np.empty((*geo.flat_pixel.shape, 3), dtype=np.uint8)
     image[:] = BACKGROUND
     image[np.isfinite(flatten(fibre, geo))] = VALID_COLOUR
     image[tow_cells] = TOW_COLOUR
-    rows, cols = planned_edges(planned, k, cal, geo, tow_width_mm).T
+    rows, cols = planned_edges(planned, k, cal, geo, tow_width_mm, observed).T
     image[rows, cols] = PLANNED_COLOUR
     return image

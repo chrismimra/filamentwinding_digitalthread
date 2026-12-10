@@ -87,7 +87,7 @@ def test_calibration_tab_runs_the_steps(cylinder_geometry, truth, tmp_path):
         tab.solve_position()
         text = tab.status.text()
         assert "Not on the mesh" not in text
-        assert "WARNING" not in text and "Body angle facing the camera" in text
+        assert "WARNING" not in text and "Camera direction (body angle)" in text
         for x, y in [(300, 500), (1700, 500), (1700, 1000)]:
             tab.session.crop_polygon = (
                 np.array([[x, y]])

@@ -56,6 +56,15 @@ class TowViewer:
         self.index = index
         row = self.rows[index]
         k = self.revolution = row["revolution"]
+        frame = row.get("frame", f"rev{k:03d}")  # older tables have no frame column
+        self.ax_overlay.clear()
+        self.ax_camera.clear()
+        self.ax_camera.axis("off")
+        if frame:
+            self._show_images(row, k, frame)
+        self._show_text(row, k, frame, index)
+
+    def _show_images(self, row, k, frame):
         flat = dataset.read_flat(self.export, k)
         gh, gw = flat.tow.shape
         extent = (
@@ -64,7 +73,6 @@ class TowViewer:
             flat.origin[1] + flat.spacing * gh,
             flat.origin[1],
         )
-        self.ax_overlay.clear()
         self.ax_overlay.imshow(
             mpimg.imread(self.export / dataset.overlay_file(k)), extent=extent
         )
@@ -74,20 +82,20 @@ class TowViewer:
             title=f"Revolution {k}: measured tow (orange), planned tow edges (blue)",
         )
 
-        s0 = dataset.read_polarisation(self.out, f"rev{k:03d}").s0  # from Conversion
-        self.ax_camera.clear()
+        s0 = dataset.read_polarisation(self.out, frame).s0  # from Conversion
         self.ax_camera.imshow(s0, cmap="gray")
         point = np.array([[row["x_mm"], row["y_mm"], row["z_mm"]]])
         if row["visible"]:  # a not-visible crossing point lies outside the view
             u, v = geometry.project(self.cal, point)
             self.ax_camera.plot(u, v, "o", mfc="none", mec="red", ms=14, mew=2)
         self.ax_camera.set(xlim=(0, s0.shape[1]), ylim=(s0.shape[0], 0))
-        self.ax_camera.set_title("Camera image (S0) with the crossing point")
-        self.ax_camera.axis("off")
+        self.ax_camera.set_title(f"Camera image (S0, {frame}) with the crossing point")
 
+    def _show_text(self, row, k, frame, index):
         xyz = ", ".join(f"{row[c]:.1f}" for c in ("x_mm", "y_mm", "z_mm"))
         lines = [
             f"Revolution {k}",
+            f"Frame: {frame}" if frame else "Frame: none",
             f"Frame time: {row['timestamp_s']:.1f} s",
             f"Crossing point: ({xyz}) mm",
             f"Planned angle: {row['planned_angle_deg']:.2f} deg",

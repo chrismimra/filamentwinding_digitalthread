@@ -74,6 +74,7 @@ def test_processing_twice_gives_identical_results(cylinder_geometry, tmp_path):
     flats_a = [dataset.read_flat(first, k) for k in range(len(rows_a))]
     second = process.process_run(run.folder, tmp_path)
     rows_b, _ = dataset.read_export(second)
+    assert [r.pop("frame") for r in rows_a] == [r.pop("frame") for r in rows_b]
     as_array = lambda rows: np.array([[float(v) for v in r.values()] for r in rows])
     np.testing.assert_array_equal(as_array(rows_a), as_array(rows_b))  # NaN == NaN
     for k, a in enumerate(flats_a):

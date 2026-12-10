@@ -65,9 +65,15 @@ def process_run(run_folder, out_folder=None, progress=None) -> Path:
     dataset.write_tow_table(out, rows)
 
     flats, overlays = {}, {}
-    for row, before, frame in zip(rows, run.frames[:-1], run.frames[1:], strict=True):
+    names = [f.name for f in run.frames]
+    observed = overlay.observed_cells(cal, geo, run.processing.incidence_limit_deg)
+    for row in rows:
         k = row["revolution"]
-        before = before.name
+        row["timestamp_s"] = np.nan
+        if not row["frame"]:  # no frame for this revolution
+            continue
+        i = names.index(row["frame"])
+        frame, before = run.frames[i], names[i - 1]
         tow = tow_matching.measured_tow(fibre[before], fibre[frame.name], geo)
         flats[k] = dataset.FlatRevolution(
             fibre_deg=mapping.flatten(fibre[frame.name], geo),
@@ -77,7 +83,7 @@ def process_run(run_folder, out_folder=None, progress=None) -> Path:
             r_ref=geo.r_ref,
         )
         overlays[k] = overlay.overlay_image(
-            fibre[frame.name], tow, planned, k, cal, geo, run.tow_width_mm
+            fibre[frame.name], tow, planned, k, cal, geo, run.tow_width_mm, observed
         )
         row["timestamp_s"] = frame.timestamp_s
 

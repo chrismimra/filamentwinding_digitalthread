@@ -100,8 +100,10 @@ class ReplayCamera:
 
 
 # Polariser pattern of the Sony IMX250MZR sensor in the acA4112-30umPOL:
-# (top-left, top-right, bottom-left, bottom-right) in degrees.
-BASLER_POLAR_PATTERN = (90, 45, 135, 0)
+# (top-left, top-right, bottom-left, bottom-right) in degrees. Set by the
+# physical validation on the banana (run banana8): with 0 and 90 the other way
+# round, all fibre angles came out mirrored and turned by 90 degrees.
+BASLER_POLAR_PATTERN = (0, 45, 135, 90)
 TIMESTAMP_TICK_S = 1e-9  # ace USB 3.0 chunk timestamp tick
 
 

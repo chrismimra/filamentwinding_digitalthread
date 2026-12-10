@@ -42,13 +42,13 @@ def test_run_without_processing_settings_loads_the_defaults(tmp_path):
     meta.pop("processing", None)
     (tmp_path / "run.json").write_text(json.dumps(meta), encoding="utf-8")
     old = dataset.read_run(tmp_path)
-    assert old.processing.dolp_threshold == 0.1
+    assert old.processing.dolp_threshold == 0.15
     assert old.processing.incidence_limit_deg == 20.0
 
 
 def test_processing_settings_round_trip(tmp_path):
     run = dataset.read_run(SYNTHETIC_RUN)
-    run.processing = dataset.Processing(dolp_threshold=0.15, incidence_limit_deg=25.0)
+    run.processing = dataset.Processing(dolp_threshold=0.2, incidence_limit_deg=25.0)
     dataset.write_run(tmp_path, run)
     assert dataset.read_run(tmp_path).processing == run.processing
 

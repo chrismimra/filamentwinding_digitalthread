@@ -4,10 +4,11 @@ Usage: `capture_reference()`, then the next frame passed to `on_frame` is the
 reference; `start()`, then each frame is logged as a revolution; `stop()`.
 Frames passed in any other state are ignored (e.g. while previewing).
 
-Revolution index k = round((t - t0) / T), with t0 the first frame after
-`start()` and T the nominal period. A frame less than T/2 after the previous
-kept frame (or with an index already logged) is a pin bounce and is dropped; skipped indices are logged as
-missed. Timestamps in the frame log are seconds from the reference frame.
+Frames are numbered in the order they arrive (rev000, rev001, ...). A frame
+less than BOUNCE_S after the previous kept frame is a double trigger and is
+dropped. The revolution period changes from revolution to revolution, so a
+missed pin pulse cannot be told from a slow revolution and is not flagged.
+Timestamps in the frame log are seconds from the reference frame.
 Raw pixels outside the crop polygon are set to 0 before saving. The run folder
 carries a copy of the calibration bundle (`calibration/`), so a later
 recalibration does not change the run.
@@ -33,6 +34,7 @@ class RecordSettings:
 
 
 BUNDLE_FOLDER = "calibration"  # the run's copy of its calibration bundle
+BOUNCE_S = 0.5  # triggers closer together than this are one pin pulse
 
 
 class Recorder:
@@ -57,8 +59,7 @@ class Recorder:
         self.run.frames = []
         self.run.missed_revolutions = []
         self.run.dropped_bounces_s = []
-        self._t_ref = self._t0 = self._t_last = None
-        self._k_last = -1
+        self._t_ref = self._t_last = None
 
     def capture_reference(self):
         """The next frame becomes the reference (empty mandrel); a new reference
@@ -97,19 +98,12 @@ class Recorder:
         if self.state != "recording":
             return None
         t = timestamp_s - self._t_ref
-        period = self.settings.nominal_period_s
-        if self._t0 is None:
-            self._t0 = t
-        k = round((t - self._t0) / period)
-        if self._t_last is not None and (
-            t - self._t_last < period / 2 or k <= self._k_last
-        ):
+        if self._t_last is not None and t - self._t_last < BOUNCE_S:
             self.run.dropped_bounces_s.append(round(t, 6))
             dataset.write_run(self.folder, self.run)
             return None
-        self.run.missed_revolutions += list(range(self._k_last + 1, k))
-        self._k_last, self._t_last = k, t
-        name = f"rev{k:03d}"
+        self._t_last = t
+        name = f"rev{self.frame_count:03d}"
         self._save(name, raw, t)
         return name
 

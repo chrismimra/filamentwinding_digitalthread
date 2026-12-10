@@ -276,6 +276,17 @@ def body_angle_facing(cal: Calibration) -> float:
     return float(np.mod(angle, 360.0))
 
 
+TOUCH_DOWN_MIN_DEG = 90.0  # touch-down this close to the camera direction: warn
+
+
+def touch_down_warning(touch_down_deg, camera_deg):
+    """Angle (deg) between the touch-down angle and the camera direction if it is
+    below TOUCH_DOWN_MIN_DEG, else None. Close to the camera, the tow passes the
+    view near the pin pulse, so small model errors put tows in the wrong frame."""
+    gap = abs((touch_down_deg - camera_deg + 180.0) % 360.0 - 180.0)
+    return gap if gap < TOUCH_DOWN_MIN_DEG else None
+
+
 def save_bundle(folder, cal: Calibration, marker_table=None):
     """Write the calibration bundle; the marker table is copied into it."""
     dataset.write_calibration(folder, cal)

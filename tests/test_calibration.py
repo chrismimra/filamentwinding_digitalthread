@@ -130,6 +130,12 @@ def test_body_angle_facing_the_camera(banana):
     assert calibration.body_angle_facing(cal) == pytest.approx(90.0, abs=0.01)
 
 
+def test_touch_down_close_to_the_camera_direction_is_warned():
+    assert calibration.touch_down_warning(90.0, 84.0) == pytest.approx(6.0)
+    assert calibration.touch_down_warning(355.0, 10.0) == pytest.approx(15.0)
+    assert calibration.touch_down_warning(264.0, 84.0) is None
+
+
 def test_markers_far_from_the_mesh_are_reported(banana):
     cal, ids, centres = banana
     centres = centres.copy()

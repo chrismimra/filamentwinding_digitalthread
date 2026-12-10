@@ -147,9 +147,9 @@ def test_a_revolution_that_never_reaches_the_camera_plane_has_no_crossing(
     assert not found.visible and np.isnan(found.point).all()
 
 
-def test_a_missed_revolution_leaves_a_gap_in_the_table(cylinder_geometry):
-    # Frame log without rev001 (missed pin pulse): revolution 2 is still
-    # numbered 2 and measured against the previous frame in the log.
+def test_a_missed_frame_leaves_a_revolution_without_frame(cylinder_geometry):
+    # Frame log without rev001 (an older run with a missed pin pulse): revolution 1
+    # has no frame, revolution 2 is measured against the previous frame in the log.
     run, cal, geo = cylinder_geometry
     gap = dataclasses.replace(run, frames=[f for f in run.frames if f.name != "rev001"])
     planned = geometry.planned_path(
@@ -157,8 +157,45 @@ def test_a_missed_revolution_leaves_a_gap_in_the_table(cylinder_geometry):
     )
     fibre = {f.name: fibre_map(run, cal, geo, f.name) for f in gap.frames}
     rows = tow_matching.tow_table(gap, cal, geo, planned, fibre)
-    assert [r["revolution"] for r in rows] == [0, 2]
+    assert [(r["revolution"], r["frame"]) for r in rows] == [
+        (0, "rev000"),
+        (1, ""),
+        (2, "rev002"),
+    ]
+    assert np.isnan(rows[1]["delta_position_mm"])
     truth = json.loads((run.folder / "truth.json").read_text(encoding="utf-8"))
     r2 = truth["revolutions"][2]
-    assert rows[1]["delta_position_mm"] == pytest.approx(r2["offset_mm"], abs=1.0)
-    assert rows[1]["delta_angle_deg"] == pytest.approx(r2["angle_error_deg"], abs=1.0)
+    assert rows[2]["delta_position_mm"] == pytest.approx(r2["offset_mm"], abs=1.0)
+    assert rows[2]["delta_angle_deg"] == pytest.approx(r2["angle_error_deg"], abs=1.0)
+
+
+def test_an_extra_turn_moves_the_tows_to_later_frames(cylinder_geometry):
+    # An extra mandrel turn without tow after rev000 (e.g. at a turnaround): the
+    # frames run one behind the touch-down model, and each tow is still found.
+    run, cal, geo = cylinder_geometry
+    planned = geometry.planned_path(
+        cal, dataset.read_path(run.folder / run.tow_file), run.tow_width_mm
+    )
+    fibre = {f.name: fibre_map(run, cal, geo, f.name) for f in run.frames}
+    names = ["reference", "rev000", "rev001", "rev002", "rev003"]
+    shifted = dict(
+        zip(
+            names,
+            [fibre[n] for n in ("reference", "rev000", "rev000", "rev001", "rev002")],
+        )
+    )
+    frames = [
+        dataset.Frame(n, dataset.frame_file(n), 12.0 * i) for i, n in enumerate(names)
+    ]
+    rows = tow_matching.tow_table(
+        dataclasses.replace(run, frames=frames), cal, geo, planned, shifted
+    )
+    assert [(r["revolution"], r["frame"]) for r in rows] == [
+        (0, "rev000"),
+        (1, "rev002"),
+        (2, "rev003"),
+    ]
+    truth = json.loads((run.folder / "truth.json").read_text(encoding="utf-8"))
+    for row, r in zip(rows, truth["revolutions"], strict=True):
+        assert row["delta_position_mm"] == pytest.approx(r["offset_mm"], abs=1.0)
+        assert row["delta_angle_deg"] == pytest.approx(r["angle_error_deg"], abs=1.0)

@@ -38,14 +38,14 @@ def _record(camera, folder, run, cal, check=None):
     return rec
 
 
-def test_bounce_dropped_and_missed_revolution_flagged(cylinder_geometry, tmp_path):
+def test_double_trigger_within_half_a_second_is_dropped(cylinder_geometry, tmp_path):
     run, cal, _ = cylinder_geometry
     t = {f.name: f.timestamp_s for f in run.frames}
     events = [
         ("reference", t["reference"]),
         ("rev000", t["rev000"]),
-        ("rev000", t["rev000"] + 0.2),  # pin bounce
-        ("rev002", t["rev002"]),  # rev001 missed
+        ("rev000", t["rev000"] + 0.2),  # double trigger
+        ("rev002", t["rev002"]),  # a slow revolution: simply the next frame
     ]
     camera = ReplayCamera(run.folder, events)
     logged = []
@@ -56,14 +56,14 @@ def test_bounce_dropped_and_missed_revolution_flagged(cylinder_geometry, tmp_pat
     _record(camera, tmp_path, run, cal, check)
 
     rec_run = dataset.read_run(tmp_path)
-    assert [f.name for f in rec_run.frames] == ["reference", "rev000", "rev002"]
+    assert [f.name for f in rec_run.frames] == ["reference", "rev000", "rev001"]
     assert [f.timestamp_s for f in rec_run.frames] == [0.0, 12.0, 36.0]
-    assert rec_run.missed_revolutions == [1]
+    assert rec_run.missed_revolutions == []
     assert rec_run.dropped_bounces_s == pytest.approx([12.2])
     assert logged == [
         ["reference", "rev000"],
         ["reference", "rev000"],
-        ["reference", "rev000", "rev002"],
+        ["reference", "rev000", "rev001"],
     ]
     assert rec_run.tow_file == run.tow_file
     assert (tmp_path / rec_run.tow_file).read_bytes() == (
@@ -103,15 +103,21 @@ def test_recorded_run_processes_like_the_committed_run(
                 assert b[key] == value
 
 
-def test_frame_with_an_index_already_logged_is_dropped(cylinder_geometry, tmp_path):
+def test_frames_are_kept_whatever_the_period(cylinder_geometry, tmp_path):
     run, cal, _ = cylinder_geometry
-    events = [("reference", 0.0), ("rev000", 12.0), ("rev001", 19.2), ("rev002", 25.7)]
+    # Periods of 7.2, 6.5 and 0.6 s against a nominal 12 s: all are revolutions.
+    events = [
+        ("reference", 0.0),
+        ("rev000", 12.0),
+        ("rev001", 19.2),
+        ("rev002", 25.7),
+        ("rev002", 26.3),
+    ]
     _record(ReplayCamera(run.folder, events), tmp_path, run, cal)
     rec_run = dataset.read_run(tmp_path)
-    # 19.2 s rounds to revolution 1; 25.7 s also rounds to 1 although it is
-    # more than half a period later, so it is dropped rather than overwriting.
-    assert [f.name for f in rec_run.frames] == ["reference", "rev000", "rev001"]
-    assert rec_run.dropped_bounces_s == pytest.approx([25.7])
+    names = ["reference", "rev000", "rev001", "rev002", "rev003"]
+    assert [f.name for f in rec_run.frames] == names
+    assert rec_run.dropped_bounces_s == []
 
 
 def test_new_reference_restarts_the_frame_log(cylinder_geometry, tmp_path):

@@ -13,3 +13,6 @@ notebooks/temp_data/
 
 #synthetic data generator and its output
 src/synthetic_data/
+
+#real-world validation data
+demoData/realWorld/

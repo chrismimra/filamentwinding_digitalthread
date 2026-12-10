@@ -636,7 +636,11 @@ class CalibrationTab(QWidget):
         if mismatch is not None:
             lines.append(f"WARNING: {mismatch:.0f} mm from the entered position")
         guide = session.body_angle_guide()
-        lines.append(f"Body angle facing the camera: {guide:.1f}° (touch-down guide)")
+        lines.append(
+            f"Camera direction (body angle): {guide:.1f}°. This is not the "
+            "touch-down angle; with the camera opposite the touch-down point, "
+            f"touch-down is about {(guide + 180.0) % 360.0:.0f}°."
+        )
         self.status.setText("\n".join(lines))
 
     # Crop polygon
@@ -678,6 +682,14 @@ class CalibrationTab(QWidget):
         folder = Path(self.bundle_folder.text())
         self.session.save(folder)
         text = f"Calibration bundle written to {folder}"
+        gap = calibration.touch_down_warning(
+            self.session.touch_down_deg, self.session.body_angle_guide()
+        )
+        if gap is not None:
+            text += (
+                f"\nWARNING: touch-down is only {gap:.0f}° from the camera direction; "
+                "tows may be assigned to the wrong revolution. Check the angle."
+            )
         if self.window.share is not None:  # a local copy, so recording needs no share
             local = self.window.spool.parent / stations.CALIBRATIONS / folder.name
             self.session.save(local)
@@ -702,7 +714,7 @@ class RecordTab(QWidget):
         self.tow_file.setText(store.value("tow_file", ""))
         self.tow_width = spin(6.35, 0.1, 100, 2, " mm")
         self.period = spin(float(store.value("period", 12.0)), 0.1, 3600, 2, " s")
-        self.dolp = spin(0.1, 0, 1, 2)
+        self.dolp = spin(dataset.Processing().dolp_threshold, 0, 1, 2)
         self.incidence = spin(20.0, 0, 89, 1, " °")
         self.auto_process = QCheckBox("Process the run after Stop")
         self.auto_process.setMinimumHeight(48)

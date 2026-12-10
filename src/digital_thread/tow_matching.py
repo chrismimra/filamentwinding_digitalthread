@@ -11,11 +11,13 @@ from digital_thread.mapping import flat_coordinates, flatten
 
 SAME_POINT_MM = 1.0  # the pixel that sees the crossing point lies this close to it
 MAX_OFF_PLANE_MM = 2.0  # a revolution that never reaches the plane has no crossing
-MIN_CHANGE_DEG = 5.0  # new tow over an older one at another angle
+MIN_CHANGE_DEG = 15.0  # new tow over an older one at another angle
+SMOOTH_PX = 9  # super-pixels (about 2 mm): smoothing before the change test only
 MIN_AREA_MM2 = 40.0  # about one tow width squared; smaller changes are noise
 WINDOW_ALONG_MM = 15.0  # measured tow used for the centre line, along the tow
 WINDOW_ACROSS_MM = 10.0  # and across it, around the crossing point
 MIN_CELLS = 100  # 1 mm2 of measured tow at least, else no measurement
+MAX_MATCH_DEG = 20.0  # a measured tow this close in angle is the revolution's tow
 
 
 @dataclass
@@ -64,13 +66,26 @@ def crossing(planned, k, cal, geo, processing):
     return Crossing(i, p, n, t, planned_deg, bool(seen and not steep))
 
 
+def smooth_fibre(fibre, size=SMOOTH_PX):
+    """Fibre angle averaged over a size x size window of valid pixels (axial
+    angles, averaged as doubled-angle vectors); NaN where the input is NaN."""
+    valid = np.isfinite(fibre)
+    doubled = np.radians(2.0 * np.where(valid, fibre, 0.0))
+    c = ndimage.uniform_filter(np.where(valid, np.cos(doubled), 0.0), size)
+    s = ndimage.uniform_filter(np.where(valid, np.sin(doubled), 0.0), size)
+    return np.where(valid, 0.5 * np.degrees(np.arctan2(s, c)), np.nan)
+
+
 def measured_tow(fibre_before, fibre_after, geo):
     """Measured tow in the flattened image: cells valid after that were invalid
     before or whose fibre angle changed by more than MIN_CHANGE_DEG, in connected
-    regions of at least MIN_AREA_MM2."""
+    regions of at least MIN_AREA_MM2. The angles are smoothed for this test only
+    (single-pixel noise exceeds the threshold on real tows); validity and all
+    later steps use the unsmoothed fibre angle."""
     valid_before, valid_after = np.isfinite(fibre_before), np.isfinite(fibre_after)
     with np.errstate(invalid="ignore"):
-        turned = np.abs(wrap_angle(fibre_after - fibre_before)) > MIN_CHANGE_DEG
+        change = wrap_angle(smooth_fibre(fibre_after) - smooth_fibre(fibre_before))
+        turned = np.abs(change) > MIN_CHANGE_DEG
     changed = valid_after & (~valid_before | turned)
     flat = flatten(changed.astype(np.float32), geo) == 1
     labels, _ = ndimage.label(flat)
@@ -120,28 +135,52 @@ def match_revolution(tow_cells, cross, cal, geo):
 
 
 def tow_table(run, cal, geo, planned, fibre_maps):
-    """One row per revolution: crossing point, planned angle and the measured
-    Delta position / Delta angle (NaN if not visible or no tow found).
-    fibre_maps: fibre angle per pixel for each frame name of the run.
+    """One row per planned revolution: crossing point, planned angle, the frame
+    it was measured in and the measured Delta position / Delta angle (NaN if not
+    visible or no tow found). fibre_maps: fibre angle per pixel for each frame
+    name of the run.
 
-    The frame log starts with the reference frame; the revolution index comes
-    from each frame's name (set from the timestamps in Data capturing), so a
-    missed revolution leaves a gap instead of shifting the numbering. The
-    measured tow is the change from the previous frame in the log."""
-    rows = []
+    Frames are numbered rev000, rev001, ... (a gap in an older run is a missed
+    frame) and the measured tow of a frame is the change from the previous frame
+    in the log. Revolution k is expected in frame k - shift. If that frame exists
+    and the revolution is visible, it and its neighbours (expected, +1, -1, each
+    after the last matched frame) are tried; the first whose measured tow lies
+    at the crossing point (Delta angle within MAX_MATCH_DEG) is used and sets the
+    shift, so a slip between the touch-down model and the frames (e.g. an extra
+    mandrel turn at a turnaround) moves the assignment instead of losing the
+    tows. A missing frame stays a gap. Rows run until the expected frame lies
+    beyond the last frame."""
     names = [f.name for f in run.frames]
-    for i in range(1, len(names)):
-        name, before = names[i], names[i - 1]
-        k = int(name.removeprefix("rev"))
+    position = {int(n.removeprefix("rev")): i for i, n in enumerate(names) if i > 0}
+    tows = {}
+
+    def measure(i, cross):
+        if i not in tows:
+            tows[i] = measured_tow(fibre_maps[names[i - 1]], fibre_maps[names[i]], geo)
+        return match_revolution(tows[i], cross, cal, geo)
+
+    rows = []
+    shift, last, k = 0, 0, 0
+    while position and k - shift <= max(position):
         cross = crossing(planned, k, cal, geo, run.processing)
+        expected = k - shift
+        frame = position.get(expected)
         delta_position = delta_angle = np.nan
         cells = 0
-        if cross.visible:
-            tow = measured_tow(fibre_maps[before], fibre_maps[name], geo)
-            delta_position, delta_angle, cells = match_revolution(tow, cross, cal, geo)
+        if cross.visible and frame is not None:  # a missing frame stays a gap
+            for n in (expected, expected + 1, expected - 1):
+                i = position.get(n)
+                if i is None or i <= last:
+                    continue
+                dp, da, used = measure(i, cross)
+                if abs(da) <= MAX_MATCH_DEG:  # NaN (no tow) never matches
+                    delta_position, delta_angle, cells = dp, da, used
+                    frame, shift, last = i, k - n, i
+                    break
         rows.append(
             {
                 "revolution": k,
+                "frame": names[frame] if frame is not None else "",
                 "visible": cross.visible,
                 "x_mm": float(cross.point[0]),
                 "y_mm": float(cross.point[1]),
@@ -152,4 +191,5 @@ def tow_table(run, cal, geo, planned, fibre_maps):
                 "tow_cells": cells,
             }
         )
+        k += 1
     return rows

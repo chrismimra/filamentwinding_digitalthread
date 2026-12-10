@@ -255,7 +255,7 @@ def test_calibration_is_solved_on_the_processing_station(capture, tmp_path):
     tab.solve_position()
     text = solved()
     assert "Reprojection error per marker" in text and "Not on the mesh" not in text
-    assert "WARNING" not in text and "Body angle facing the camera" in text
+    assert "WARNING" not in text and "Camera direction (body angle)" in text
     tab.session.crop_polygon = np.array([[300, 500], [1700, 500], [1700, 1000]])
     tab.touch_down.setValue(74)
     bundle = share / stations.CALIBRATIONS / "installation"

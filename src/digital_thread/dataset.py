@@ -116,7 +116,7 @@ class Frame:
 class Processing:
     """Processing settings of a run (Mapping: valid pixels)."""
 
-    dolp_threshold: float = 0.1
+    dolp_threshold: float = 0.15
     incidence_limit_deg: float = 20.0
 
 
@@ -297,6 +297,7 @@ def read_fibre(folder, name: str) -> np.ndarray:
 TOW_TABLE_FILE = "tow_table.csv"
 TOW_TABLE_COLUMNS = (
     "revolution",
+    "frame",  # frame the revolution was measured in ("" if none)
     "visible",
     "x_mm",
     "y_mm",
@@ -319,6 +320,7 @@ def write_tow_table(folder, rows: list[dict], columns=TOW_TABLE_COLUMNS):
 
 _TOW_TABLE_TYPES = {
     "revolution": int,
+    "frame": str,
     "tow_cells": int,
     "visible": lambda v: v == "True",
 }
