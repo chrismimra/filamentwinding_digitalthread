@@ -12,22 +12,23 @@ import planning_reference as ref
 import pytest
 
 from digital_thread.planning import Surface, build_surface, summary
+from digital_thread.planning.spine import spine_curve
 
 MESH = 1.0  # mm, known-answer tests
 R_NONWIND = 20.0  # mm: covers the vessel's polar openings (radius 15)
 SURFACES = {}
 
 
-def surface(name, r_nonwind=R_NONWIND):
+def surface(name, r_nonwind=R_NONWIND, mesh_size=MESH):
     """The surface of a synthetic mandrel, built once per test session."""
-    key = (name, r_nonwind)
+    key = (name, r_nonwind, mesh_size)
     if key not in SURFACES:
         m = ref.load(name)
         SURFACES[key] = build_surface(
             m.folder / "mesh.stl",
             (m.axis_point, m.axis_dir),
             r_nonwind,
-            mesh_size=MESH,
+            mesh_size=mesh_size,
         )
     return SURFACES[key]
 
@@ -78,7 +79,7 @@ def test_non_wind_mask_is_exact_away_from_the_radius(name, r):
 
 
 def test_no_non_wind_radius_gives_an_empty_mask():
-    s = surface("cylinder", None)
+    s = surface("cylinder", None, mesh_size=5.0)  # no known answer: coarse is enough
     assert not s.nonwind.any()
 
 
@@ -98,7 +99,7 @@ def test_cylinder_open_ends_are_surface_edges():
 def test_vessel_polar_openings_inside_the_non_wind_cylinder_give_no_surface_edges():
     assert len(surface("vessel").surface_edges) == 0
     # Without the non-wind area the polar openings are surface edges.
-    assert len(surface("vessel", None).surface_edges) > 0
+    assert len(surface("vessel", None, mesh_size=5.0).surface_edges) > 0
 
 
 def test_axis_from_a_calibration_bundle(tmp_path):
@@ -146,6 +147,7 @@ def test_summary_names_faces_surface_edges_and_non_wind_share():
     assert f"{len(surface('cylinder').faces)} faces" in text
     assert "surface edges: 2 loops" in text
     assert "non-wind: 0.0 % of faces" in text
+    assert f"spine: {len(surface('cylinder').spine_stations)} stations" in text
 
 
 @pytest.mark.parametrize("name", ["cylinder", "elliptic", "vessel", "torus", "dimple"])
@@ -161,3 +163,56 @@ def test_visibility_keeps_every_face_of_the_synthetic_mandrels(name):
 
     assert area(s.vertices, s.faces) == pytest.approx(area(v, f), rel=1e-9)
     assert s.dropped == []
+
+
+def _spine(s, axial):
+    """Spine points and tangents of a surface at axial coordinates."""
+    return spine_curve(s.spine_stations, s.spine_centroids, s.axis_point, s.axis_dir)(
+        axial
+    )
+
+
+def _angle_deg(u, v):
+    return np.degrees(np.arccos(np.clip(np.sum(u * v, axis=-1), -1, 1)))
+
+
+def test_cylinder_spine_is_the_axis():
+    s = surface("cylinder")
+    assert s.spine_stations.min() <= 5 and s.spine_stations.max() >= 395
+    y = np.linspace(-20, 420, 2000)  # beyond the end stations too (linear extension)
+    points, tangents = _spine(s, y)
+    assert _rho(points).max() < 0.5
+    assert _rho(s.spine_centroids).max() < 0.5
+    assert _angle_deg(tangents, ref.Y).max() < 0.1
+    assert _angle_deg(s.face_tangents, ref.Y).max() < 0.1
+
+
+def test_torus_spine_is_the_centroid_curve_of_the_sections():
+    s = surface("torus")
+    m = ref.load("torus")
+    # Planes within r sin(sweep / 2) = 20 mm of a chord end cut the open end: skipped.
+    assert s.spine_stations.min() == pytest.approx(25)
+    assert s.spine_stations.max() >= 375 and s.spine_stations.max() <= 380
+    y = np.linspace(s.spine_stations[0], s.spine_stations[-1], 2000)
+    points, tangents = _spine(s, y)
+    assert np.linalg.norm(points - m.section_centroid(y), axis=1).max() < 0.5
+    assert (
+        np.linalg.norm(
+            s.spine_centroids - m.section_centroid(s.spine_stations), axis=1
+        ).max()
+        < 0.5
+    )
+    exact = m.section_centroid(y + 0.01) - m.section_centroid(y - 0.01)
+    exact /= np.linalg.norm(exact, axis=1, keepdims=True)
+    assert _angle_deg(tangents, exact).max() < 0.5
+
+
+def test_faces_lie_in_their_spine_section():
+    s = surface("torus")
+    y = s.vertices[s.faces].mean(axis=1) @ s.axis_dir
+    st = s.spine_stations
+    inside = (y >= st[0]) & (y < st[-1])
+    i = s.face_section[inside]
+    assert ((st[i] <= y[inside]) & (y[inside] < st[i + 1])).all()
+    assert set(s.face_section[y < st[0]]) == {0}
+    assert set(s.face_section[y >= st[-1]]) == {len(st) - 2}

@@ -1,4 +1,4 @@
-"""Winding surface (notebook 02, P1) from real STEP mandrels: the visibility test.
+"""Winding surface (notebook 02, P1) from real STEP mandrels: visibility and spine.
 
 Invariant tests (no known answer) at the default 5 mm planning mesh: the parts a
 tow can touch are kept, bores, pockets, inner tubes and dowels dropped. Checked
@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
 
 from digital_thread.planning import build_surface, summary
+from digital_thread.planning.spine import spine
 
 DATA = Path(__file__).parents[1] / "demoData"
 BANANA = DATA / "Banana 1.STEP"
@@ -100,6 +101,39 @@ def test_banana_two_runs_are_identical():
 def test_summary_lists_the_dropped_cad_surfaces():
     s = banana()
     assert f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]}, " in summary(s)
+
+
+def test_banana_spine_runs_through_the_body_and_the_shafts():
+    s = banana()
+    st, c = s.spine_stations, s.spine_centroids
+    assert st.min() <= -295 and st.max() >= 895  # shaft end to shaft end
+    assert np.all(np.diff(st) == 5)  # every station has a closed section
+    # Shafts; a plane on the end face cuts just below it (y = -100: the shaft).
+    shaft = (st <= -100) | (st > 700)
+    assert np.hypot(c[shaft, 0], c[shaft, 2]).max() < 0.5
+    # Over the body the spine stays within the body cross-section.
+    v = s.vertices[np.hypot(s.vertices[:, 0], s.vertices[:, 2]) > 20]
+    for station, centroid in zip(st[~shaft], c[~shaft], strict=True):
+        slab = v[np.abs(v[:, 1] - station) < 2.5]
+        assert (centroid[[0, 2]] > slab[:, [0, 2]].min(axis=0) + 5).all(), station
+        assert (centroid[[0, 2]] < slab[:, [0, 2]].max(axis=0) - 5).all(), station
+
+
+def test_banana_spine_ignores_the_shaft_tube_hidden_in_the_body():
+    # 100 mm of each shaft tube (radius 15.9) stays inside the body, from its end
+    # face (y = -100, 700) to y = 0, 600: an inner loop of those sections.
+    s = banana()
+    tri = s.vertices[s.faces]
+    y = tri[..., 1]
+    tube = (np.abs(np.hypot(tri[..., 0], tri[..., 2]) - 15.9) < 0.1).all(axis=1)
+    inside = ((y.min(1) > -99.9) & (y.max(1) < 0.1)) | (
+        (y.min(1) > 599.9) & (y.max(1) < 699.9)
+    )
+    hidden = tube & inside
+    assert hidden.sum() > 1000
+    without = spine(s.vertices, s.faces[~hidden], s.axis_point, s.axis_dir, 5.0)
+    np.testing.assert_array_equal(without[0], s.spine_stations)
+    np.testing.assert_allclose(without[1], s.spine_centroids, atol=1e-9)
 
 
 # WindingDummie: one solid about +Z; barrel R125 z 0..185, dome 185..300, bore R70

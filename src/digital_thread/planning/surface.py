@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from digital_thread.planning.spine import spine
+
 TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
 STEP_SUFFIXES = {".step", ".stp"}
 # Visibility test: a face is visible if most of these rays escape.
@@ -52,6 +54,7 @@ class Surface:
     spine_stations: np.ndarray | None = None  # (s,) axial coordinate
     spine_centroids: np.ndarray | None = None  # (s, 3)
     spine_tangents: np.ndarray | None = None  # (s, 3)
+    face_tangents: np.ndarray | None = None  # (m, 3) spine tangent at the face
     face_section: np.ndarray | None = None  # (m,) spine section index
     # Build-up record (ticket 5)
     thickness: np.ndarray | None = None  # (m,) mm
@@ -114,6 +117,9 @@ def build_surface(
     vertices, faces = _compact(vertices, faces[keep])
 
     nonwind = _nonwind(vertices, faces, point, direction, r_nonwind)
+    stations, centroids, tangents, face_tangents, face_section = spine(
+        vertices, faces, point, direction, station_spacing
+    )
     return Surface(
         vertices=vertices,
         faces=faces,
@@ -124,6 +130,11 @@ def build_surface(
         settings=settings,
         input_hash=_input_hash(mandrel_file, point, direction, settings),
         dropped=dropped,
+        spine_stations=stations,
+        spine_centroids=centroids,
+        spine_tangents=tangents,
+        face_tangents=face_tangents,
+        face_section=face_section,
     )
 
 

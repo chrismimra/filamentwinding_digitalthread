@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import planning_reference as ref
 import pytest
 
 from digital_thread import (
@@ -20,12 +21,14 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
+from digital_thread.planning import spine
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
+PLANNING = NOTEBOOK.with_name("02_PathPlanningNotebook.ipynb")
 
 
-def notebook_cell(marker):
-    cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+def notebook_cell(marker, notebook=NOTEBOOK):
+    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
     for cell in cells:
         source = "".join(cell["source"])
         if cell["cell_type"] == "code" and source.startswith(marker):
@@ -146,3 +149,23 @@ def test_tow_matching_matches_notebook(cylinder_geometry):
         tow_matching.measured_tow(fibre["rev001"], fibre["rev002"], geo),
         nb["measured_tow"](fibre["rev001"], fibre["rev002"], geo),
     )
+
+
+def test_spine_matches_notebook():
+    nb = notebook_cell("# Spine", PLANNING)
+    vertices, faces = ref.load("torus").mesh()
+    # A tilted axis, so that the frame and the cut are not aligned with the mesh.
+    point, direction = np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03])
+    ours = spine.spine(vertices, faces, point, direction, 7.0)
+    theirs = nb["spine"](vertices, faces, point, direction, 7.0)
+    assert len(ours) == len(theirs) == 5
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    curve, nb_curve = (
+        f(ours[0], ours[1], point, direction)
+        for f in (spine.spine_curve, nb["spine_curve"])
+    )
+    axial = np.linspace(-50, 450, 101)  # beyond the end stations too
+    for a, b in zip(curve(axial), nb_curve(axial), strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert spine.PLANE_TOL == nb["PLANE_TOL"]

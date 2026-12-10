@@ -297,6 +297,26 @@ class Torus(Mandrel):
         u = self._frame(points)[0]
         return np.abs(np.abs(u) - self.half) * self.R < 1e-3
 
+    def section_centroid(self, y):
+        """Area centroid of the full tube section in the plane y (perpendicular to
+        the winding axis), as (0, y, z); valid where the plane misses the open ends.
+
+        In the plane, rho = sqrt(d^2 + (z - cz)^2) with d = y - cy is the distance
+        from the torus axis; the section is x^2 + (rho - R)^2 <= r^2 on the side
+        z < cz. With rho = R + r sin(phi) its width is 2 r cos(phi), and the area
+        and first moment are integrals over phi (Gauss-Legendre, 200 nodes).
+        """
+        y = np.atleast_1d(np.asarray(y, float))
+        x, w = np.polynomial.legendre.leggauss(200)
+        phi = x * np.pi / 2
+        rho = self.R + self.r * np.sin(phi)
+        d = (y - self.centre[1])[:, None]
+        root = np.sqrt(rho**2 - d**2)
+        weight = w * 2 * self.r**2 * np.cos(phi) ** 2 * rho / root  # dA / dphi
+        z = self.centre[2] - root
+        zc = np.sum(weight * z, axis=1) / np.sum(weight, axis=1)
+        return np.stack([np.zeros_like(y), y, zc], -1)
+
     def _revolution(self):
         return self.centre, np.array([1.0, 0.0, 0.0])
 
