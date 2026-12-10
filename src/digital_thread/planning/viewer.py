@@ -9,7 +9,12 @@ slot this way).
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
         [--r-nonwind R] [--mesh-size H] [--cache FOLDER] [--tow FILE ...]
-        [--program FILE] [--machine FILE]
+        [--program FILE] [--machine FILE] [--analyse]
+
+The P2 mandrel analysis (`analysis=`, `add_analysis`) adds the colour layers
+"windability" (class per face) and "admissible alpha width" (width of the admissible
+winding angle range per face), the "region numbers" at the listed concave regions
+and its summary in the text panel (switchable with the surface summary).
 
 Tow files (`tows=`, `add_tows`) are snapped to the surface and shown as ribbons of
 tow width; the slider (and the Left/Right keys) steps through their points, each
@@ -37,6 +42,7 @@ import numpy as np
 import pyvista as pv
 
 from digital_thread import dataset, geometry
+from digital_thread.planning import analysis as analysis_module
 from digital_thread.planning import cell, kuka
 from digital_thread.planning.surface import TOW_WIDTH, Surface, build_surface, summary
 
@@ -45,6 +51,11 @@ CHECKBOX_GAP = 6  # px between rows
 INFO_WIDTH = 80  # characters per line of the text panel
 CURVATURE_CMAP = "coolwarm"  # concave positive: red concave, blue convex
 TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "teal")
+# Windability classes, by class code (analysis.CLASSES).
+CLASS_COLOURS = ("mediumseagreen", "gold", "firebrick", "dimgrey")
+ALPHA_CMAP = "viridis"  # admissible alpha width, 0 to 180 deg
+NONE_COLOUR = "magenta"  # faces that admit no alpha (unwindable, non-wind area)
+SPELLED = str.maketrans({"α": "alpha", "∪": "U"})  # not in the VTK font
 
 
 class Layer:
@@ -75,8 +86,9 @@ class Viewer:
     (the program's sub-steps if a program is given, else the tow points); without
     path data it does nothing. `tows` are tow files (see `add_tows`), `tow_width`
     in mm. `program` is a kuka.Program or a KRL file, `machine` a cell.Machine, a
-    `machine.json` path or None (defaults). `off_screen=True` renders without a
-    window (tests, screenshots).
+    `machine.json` path or None (defaults). `analysis` is a P2 MandrelAnalysis of
+    the surface (see `add_analysis`). `off_screen=True` renders without a window
+    (tests, screenshots).
     """
 
     def __init__(
@@ -86,13 +98,16 @@ class Viewer:
         tow_width=TOW_WIDTH,
         program=None,
         machine=None,
+        analysis=None,
         off_screen=False,
     ):
         self.surface = surface
+        self.analysis = None
         self.machine = cell.machine(machine)
         self.e1 = 0.0  # deg, the mandrel's current E1
         self.matrix = self.machine.transform(surface.axis_point, surface.axis_dir)
         self._mandrel_actors = []  # drawn through self.matrix
+        self._mandrel_points = []  # (PolyData, STEP points): labels moved by hand
         self.plotter = pv.Plotter(off_screen=off_screen, notebook=False)
         self.plotter.enable_depth_peeling()
         self.layers: dict[str, Layer] = {}
@@ -121,6 +136,8 @@ class Viewer:
             self._add_program(kuka.read_program(program))
         if len(tows):
             self.add_tows(tows, tow_width)
+        if analysis is not None:
+            self.add_analysis(analysis)
         self.step(self.n_steps - 1)
         self.plotter.camera_position = "iso"
 
@@ -169,9 +186,12 @@ class Viewer:
         if layer.checkbox is not None:
             layer.checkbox.GetRepresentation().SetState(int(on))
 
-    def set_info(self, text):
-        """The text panel (upper right), e.g. a slice's summary; long lines are
-        wrapped and cut so the panel keeps a readable font size."""
+    def set_info(self, text, panel=None):
+        """The text panel (upper right; `panel`: another corner text actor, e.g.
+        `self.analysis_info`), e.g. a slice's summary; long lines are wrapped and
+        cut so the panel keeps a readable font size. Characters the VTK font
+        lacks are spelled out (alpha, U)."""
+        text = text.translate(SPELLED)
         lines = [
             wrapped
             for line in text.splitlines()
@@ -185,7 +205,7 @@ class Viewer:
             )
             or [""]
         ]
-        self.info.SetText(3, "\n".join(lines))  # 3: upper right corner
+        (panel or self.info).SetText(3, "\n".join(lines))  # 3: upper right corner
 
     # Steps ------------------------------------------------------------------
 
@@ -214,6 +234,8 @@ class Viewer:
         self.matrix = self.machine.transform(s.axis_point, s.axis_dir, self.e1)
         for actor in self._mandrel_actors:
             actor.user_matrix = self.matrix
+        for points, step_points in self._mandrel_points:
+            points.points = _apply(self.matrix, step_points)
 
     def _set_steps(self, n):
         """Set the number of steps and the slider's range to it."""
@@ -346,6 +368,99 @@ class Viewer:
         self.plotter.render()
         return self.plotter.screenshot(path)
 
+    # P2 mandrel analysis ----------------------------------------------------
+
+    def add_analysis(self, analysis):
+        """The P2 mandrel analysis of the surface as layers: "windability" (class
+        per face, with a legend) and "admissible alpha width" (2 x the half-width
+        of the admissible alpha range per face, 0 to 180 deg; faces without an
+        admissible alpha in NONE_COLOUR), both colour layers; "region numbers" (the number of each
+        listed concave region at its face nearest to the region's area-weighted
+        centroid); its summary in the text panel, switchable with the surface
+        summary ("analysis summary" and "surface summary" layers)."""
+        if self.analysis is not None:
+            raise ValueError("the viewer has an analysis")
+        if len(analysis.face_class) != len(self.surface.faces):
+            raise ValueError("the analysis is not of this surface")
+        self.analysis = analysis
+        p, n = self.plotter, len(analysis_module.CLASSES)
+        mesh = self.mesh.copy()
+        mesh.cell_data["windability"] = analysis.face_class.astype(float)
+        mesh.cell_data["alpha width"] = 2.0 * analysis.alpha_half
+        bar = {"position_x": 0.3, "position_y": 0.02, "width": 0.4}
+        actor = p.add_mesh(
+            mesh,
+            scalars="windability",
+            preference="cell",
+            cmap=list(CLASS_COLOURS),
+            clim=(-0.5, n - 0.5),
+            n_colors=n,
+            show_scalar_bar=False,
+        )
+        _in_front(actor)
+        legend = p.add_legend(
+            [list(c) for c in zip(analysis_module.CLASSES, CLASS_COLOURS, strict=True)],
+            bcolor="white",
+            face="rectangle",
+            size=(0.18, 0.14),
+            loc="lower center",
+        )
+        self.add_layer("windability", [actor, legend], group="colour")
+        title = f"admissible alpha width (deg; {NONE_COLOUR}: none)"
+        actor = p.add_mesh(
+            mesh.copy(),  # own active scalars per layer
+            scalars="alpha width",
+            preference="cell",
+            cmap=ALPHA_CMAP,
+            clim=(0.0, 180.0),
+            nan_color=NONE_COLOUR,
+            scalar_bar_args={**bar, "title": title},
+        )
+        _in_front(actor)
+        self.add_layer(
+            "admissible alpha width",
+            [actor, p.scalar_bars[title]],
+            group="colour",
+            visible=False,
+        )
+        # region_labels: the label points (BASE 1) with their "label" array
+        self.region_labels, labels = self._labels(
+            [_label_point(self.surface, analysis, r.faces) for r in analysis.regions],
+            [str(r.number) for r in analysis.regions],
+        )
+        self.add_layer("region numbers", labels)
+        self.analysis_info = p.add_text(
+            "", position="upper_right", font_size=8, color="black"
+        )
+        self.set_info(analysis_module.summary(analysis), self.analysis_info)
+        self.add_layer("analysis summary", self.analysis_info, group="summary")
+        self.add_layer("surface summary", self.info, group="summary", visible=False)
+        p.render()
+
+    def _labels(self, points, labels):
+        """Labels at STEP points (k, 3) that turn with the mandrel: the PolyData
+        of the label points, moved with the mandrel placement, and the actors
+        (none without points)."""
+        step_points = np.asarray(points, dtype=float).reshape(-1, 3)
+        points = pv.PolyData(_apply(self.matrix, step_points))
+        actors = []
+        if len(step_points):
+            points.point_data["label"] = np.asarray(labels, dtype=str)
+            actor = self.plotter.add_point_labels(
+                points,
+                "label",
+                font_size=16,
+                bold=True,
+                text_color="black",
+                shape_color="white",
+                shape_opacity=0.8,
+                show_points=False,
+                always_visible=True,
+            )
+            actors.append(actor)
+            self._mandrel_points.append((points, step_points))
+        return points, actors
+
     # P1 surface layers ------------------------------------------------------
 
     def _add_surface_layers(self):
@@ -413,6 +528,20 @@ class Viewer:
         )
         _in_front(actor)
         return [actor, self.plotter.scalar_bars[title]]
+
+
+def _apply(matrix, points):
+    """The points (k, 3) through the 4x4 transform `matrix`."""
+    m = np.asarray(matrix, dtype=float)
+    return points @ m[:3, :3].T + m[:3, 3]
+
+
+def _label_point(surface, analysis, faces):
+    """Where a region's number goes: the centroid of its face nearest to the
+    area-weighted centroid of its faces (on the region, also for a curved one)."""
+    centroids = surface.vertices[surface.faces[faces]].mean(axis=1)
+    mean = np.average(centroids, axis=0, weights=analysis.face_area[faces])
+    return centroids[np.argmin(np.linalg.norm(centroids - mean, axis=1))]
 
 
 def _surface_mesh(surface):
@@ -485,11 +614,13 @@ def open_mandrel(
     tow_width=TOW_WIDTH,
     program=None,
     machine=None,
+    analyse=False,
     off_screen=False,
 ):
     """Viewer of a mandrel file (STEP or STL) and its axis: the surface from
     `build_surface` (loaded from `cache` while its inputs do not change), with
-    the tow files `tows`, the KUKA `program` and the `machine` placement."""
+    the tow files `tows`, the KUKA `program` and the `machine` placement; with
+    `analyse` also the P2 mandrel analysis (default settings)."""
     surface = build_surface(
         mandrel_file, axis, r_nonwind, mesh_size=mesh_size, cache=cache
     )
@@ -499,6 +630,7 @@ def open_mandrel(
         tow_width=tow_width,
         program=program,
         machine=machine,
+        analysis=analysis_module.analyse(surface) if analyse else None,
         off_screen=off_screen,
     )
 
@@ -539,6 +671,11 @@ def main(argv=None):
         "--machine", type=Path, help="machine.json (default: the default values)"
     )
     parser.add_argument(
+        "--analyse",
+        action="store_true",
+        help="add the P2 mandrel analysis (windability, admissible alpha, regions)",
+    )
+    parser.add_argument(
         "--screenshot", type=Path, help="render off screen to this PNG, no window"
     )
     args = parser.parse_args(argv)
@@ -559,6 +696,7 @@ def main(argv=None):
         tow_width=args.tow_width,
         program=args.program,
         machine=args.machine,
+        analyse=args.analyse,
         off_screen=args.screenshot is not None,
     )
     if args.screenshot is not None:

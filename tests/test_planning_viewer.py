@@ -6,6 +6,7 @@ from krl_helper import ply, program
 from planning_reference import DATA, surface
 
 from digital_thread import dataset
+from digital_thread.planning import analyse
 from digital_thread.planning import viewer as viewer_module
 from digital_thread.planning.cell import Machine
 from digital_thread.planning.kuka import parse_krl
@@ -259,5 +260,73 @@ def test_command_line_takes_a_program_and_a_machine(tmp_path):
     args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
     args += ["--program", str(text_file(tmp_path, program(ply("L", HOOP))))]
     args += ["--machine", str(machine)]
+    assert viewer_module.main(args) == 0
+    assert png.is_file()
+
+
+# P2 mandrel analysis ------------------------------------------------------------
+
+# The dimpled cylinder at the 1 mm planning mesh of the P2 tests (shared with them):
+# one listed region, the dimple facing +Z.
+
+
+@pytest.fixture(scope="module")
+def dimple():
+    s = surface("dimple")
+    return s, analyse(s)
+
+
+@pytest.fixture
+def analysis_view(dimple):
+    s, analysis = dimple
+    v = Viewer(s, analysis=analysis, off_screen=True)
+    yield v
+    v.plotter.close()
+
+
+def test_dimple_windability_layer_exists_and_region_1_is_labelled(analysis_view):
+    v = analysis_view
+    s, analysis = v.surface, v.analysis
+    classes = _data(v.layers["windability"].actors[0]).cell_data["windability"]
+    np.testing.assert_array_equal(classes, analysis.face_class)
+    width = _data(v.layers["admissible alpha width"].actors[0]).cell_data["alpha width"]
+    np.testing.assert_array_equal(width, 2 * analysis.alpha_half)
+    assert list(v.region_labels.point_data["label"]) == ["1"]
+    assert all(_shown(v.layers["region numbers"]))
+    # on the dimple: a face of region 1, at E1 = 0 the label is at its STEP point
+    centroids = s.vertices[s.faces[analysis.regions[0].faces]].mean(axis=1)
+    distance = np.linalg.norm(centroids - v.region_labels.points[0], axis=1)
+    assert distance.min() < 1e-9
+    assert "Mandrel analysis" in v.analysis_info.GetText(3)
+    assert v.layers["analysis summary"].visible
+    v.layers["surface summary"].visible = True
+    assert not v.layers["analysis summary"].visible
+    assert v.screenshot().std() > 0
+
+
+def test_analysis_colour_layers_share_the_colour_slot(analysis_view):
+    v = analysis_view
+    colour = {name for name, layer in v.layers.items() if layer.group == "colour"}
+    assert colour == {"k1", "k2", "windability", "admissible alpha width"}
+    v.layers["admissible alpha width"].visible = True
+    assert not any(_shown(v.layers["windability"]))
+
+
+def test_analysis_layers_turn_with_the_mandrel(analysis_view):
+    v = analysis_view
+    label = v.region_labels.points[0].copy()
+    v.set_machine(Machine(e1_offset=30.0))
+    for name in ("windability", "admissible alpha width"):
+        matrix = np.asarray(v.layers[name].actors[0].user_matrix)
+        np.testing.assert_array_equal(matrix, v.matrix)
+    m = np.asarray(v.matrix)
+    np.testing.assert_allclose(v.region_labels.points[0], m[:3, :3] @ label + m[:3, 3])
+    assert np.linalg.norm(v.region_labels.points[0] - label) > 1.0
+
+
+def test_command_line_adds_the_analysis(tmp_path):
+    png = tmp_path / "view.png"
+    args = [str(DATA / "cylinder" / "mesh.stl"), "--axis", "0", "0", "0", "0", "1"]
+    args += ["0", "--cache", str(tmp_path), "--screenshot", str(png), "--analyse"]
     assert viewer_module.main(args) == 0
     assert png.is_file()
