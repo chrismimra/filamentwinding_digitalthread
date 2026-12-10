@@ -28,7 +28,7 @@ from digital_thread.planning.spine import spine
 
 TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
 STEP_SUFFIXES = {".step", ".stp"}
-# Visibility test: a face is visible if most of these rays escape.
+# Visibility test: a face is visible if most of these rays escape, enclosed if none.
 VISIBILITY_RAYS = 15  # fixed directions, odd so there is no tie
 VISIBILITY_CONE = 30.0  # degrees, half-angle of the cone about the outward normal
 VISIBILITY_OFFSET = 0.01  # mm, ray origins lie this far off the face
@@ -52,8 +52,9 @@ class Surface:
     settings: dict
     input_hash: str  # of the mandrel file's bytes, the axis and the settings
     # Dropped by the visibility test, with face count and area (mm^2) of the mandrel
-    # mesh: STEP one entry per CAD surface ("surface": gmsh tag), STL one entry for
-    # all dropped faces; empty if nothing was dropped.
+    # mesh: STEP one entry per CAD surface ("surface": gmsh tag) plus one entry
+    # ("kind": "enclosed") for the fully enclosed faces of kept CAD surfaces, STL one
+    # entry for all dropped faces; empty if nothing was dropped.
     dropped: list
     # Normals and curvature
     vertex_normals: np.ndarray  # (n, 3) Fu et al. 2017 eq. 14
@@ -176,7 +177,8 @@ def build_surface(
 
     Only the faces a tow can touch are kept (visibility test: most rays in a cone
     about the outward normal escape); on STEP whole CAD surfaces are kept or
-    dropped, by area majority of their faces, and the dropped ones are listed.
+    dropped, by area majority of their faces, and the dropped ones are listed;
+    fully enclosed faces (no ray escapes) are dropped even within a kept surface.
     Normals, principal curvatures (quadric fit within the fit radius) and the
     spine are computed on the winding surface.
     `axis` is (point, direction) or the path of a calibration bundle (its
@@ -316,8 +318,8 @@ def _cone_directions(n_rays, half_angle):
     return np.stack([sin_t * np.cos(phi), sin_t * np.sin(phi), cos_t], axis=1)
 
 
-def _visible(vertices, faces, scene):
-    """Per face: most rays of the visibility cone, cast from just off its
+def _escaped(vertices, faces, scene):
+    """Per face: how many rays of the visibility cone, cast from just off its
     centroid, escape the scene mesh (Open3D ray casting, float32)."""
     import open3d as o3d
 
@@ -333,7 +335,7 @@ def _visible(vertices, faces, scene):
     for x, y, z in _cone_directions(VISIBILITY_RAYS, VISIBILITY_CONE):
         rays = np.hstack([origins, x * t1 + y * t2 + z * n]).astype(np.float32)
         escaped += ~raycasting.test_occlusions(o3d.core.Tensor(rays)).numpy()
-    return 2 * escaped > VISIBILITY_RAYS
+    return escaped
 
 
 def _winding_faces(vertices, faces, tags, scene):
@@ -341,9 +343,11 @@ def _winding_faces(vertices, faces, tags, scene):
     `Surface.dropped`).
 
     STL (`tags` None): the visible faces. STEP: the faces of every CAD surface
-    whose visible faces hold most of its area.
+    whose visible faces hold most of its area, except the fully enclosed ones (no
+    ray escapes, e.g. a shaft tube's length hidden inside the body).
     """
-    visible = _visible(vertices, faces, scene)
+    escaped = _escaped(vertices, faces, scene)
+    visible = 2 * escaped > VISIBILITY_RAYS
     area = face_areas(vertices, faces)
     if tags is None:
         if visible.all():
@@ -360,7 +364,17 @@ def _winding_faces(vertices, faces, tags, scene):
         {"surface": int(surfaces[i]), "faces": int(count[i]), "area": float(total[i])}
         for i in np.flatnonzero(~kept)
     ]
-    return kept[index], dropped
+    keep = kept[index]
+    enclosed = keep & (escaped == 0)
+    if enclosed.any():
+        dropped.append(
+            {
+                "kind": "enclosed",
+                "faces": int(enclosed.sum()),
+                "area": float(area[enclosed].sum()),
+            }
+        )
+    return keep & ~enclosed, dropped
 
 
 def _compact(vertices, faces):
@@ -503,12 +517,19 @@ def _loops(edges):
 
 def _dropped_line(surface: Surface) -> str:
     """Summary line of what the visibility test dropped."""
-    faces = sum(d["faces"] for d in surface.dropped)
-    area = sum(d["area"] for d in surface.dropped)
+    whole = [d for d in surface.dropped if "surface" in d]
+    enclosed = [d for d in surface.dropped if d.get("kind") == "enclosed"]
+    faces = sum(d["faces"] for d in whole)
+    area = sum(d["area"] for d in whole)
     size = f"{faces} faces, {area:.0f} mm²"
-    if Path(surface.settings["mandrel_file"]).suffix.lower() in STEP_SUFFIXES:
-        tags = ", ".join(str(d["surface"]) for d in surface.dropped)
-        return f"  dropped CAD surfaces: {len(surface.dropped)}" + (
-            f" ({tags}; {size})" if surface.dropped else ""
-        )
-    return f"  dropped faces: {faces}" + (f" ({area:.0f} mm²)" if faces else "")
+    if Path(surface.settings["mandrel_file"]).suffix.lower() not in STEP_SUFFIXES:
+        faces = sum(d["faces"] for d in surface.dropped)
+        area = sum(d["area"] for d in surface.dropped)
+        return f"  dropped faces: {faces}" + (f" ({area:.0f} mm²)" if faces else "")
+    tags = ", ".join(str(d["surface"]) for d in whole)
+    line = f"  dropped CAD surfaces: {len(whole)}" + (
+        f" ({tags}; {size})" if whole else ""
+    )
+    for d in enclosed:
+        line += f"; enclosed faces: {d['faces']} ({d['area']:.0f} mm²)"
+    return line

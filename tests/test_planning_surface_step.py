@@ -1,8 +1,8 @@
 """Winding surface (notebook 02, P1) from real STEP mandrels: visibility and spine.
 
 Invariant tests (no known answer) at the default 5 mm planning mesh: the parts a
-tow can touch are kept, bores, pockets, inner tubes and dowels dropped. Checked
-by geometry of the kept faces, through `build_surface` only.
+tow can touch are kept, bores, pockets, inner tubes, dowels and fully enclosed
+faces dropped. Checked by geometry of the kept faces, through `build_surface` only.
 """
 
 from pathlib import Path
@@ -13,16 +13,17 @@ import pytest
 pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
 
 from digital_thread.planning import CLASSES, Surface, analyse, build_surface
-from digital_thread.planning.spine import spine
 
 DATA = Path(__file__).parents[1] / "demoData"
 BANANA = DATA / "Banana 1.STEP"
 DUMMIE = DATA / "WindingDummie.step"  # not committed
 MESH = 5.0  # mm
 R_NONWIND = 20.0  # mm: the banana's shafts (radius 15.9), the dummie's top hole
-# mm: the banana's body (end faces at y = -100 and 700) is windable within r, the
-# shafts beyond it are not (their faces next to the end faces lie 0.03 mm beyond).
-BANANA_RANGE = (-100.5, 700.5)
+# mm: the banana's body (end faces at y = -100 and 700) is windable within r; the
+# shafts and the rings where they meet the end faces are not. Half a planning mesh
+# inside the end faces: the shaft tube's mesh does not follow the end face, so the
+# ring left where its enclosed faces are dropped is jagged by up to 2.6 mm.
+BANANA_RANGE = (-97.5, 697.5)
 SURFACES = {}
 
 
@@ -87,14 +88,9 @@ def test_banana_keeps_the_on_axis_shafts(outside):
 
 def test_banana_keeps_the_body_closed_and_whole():
     s = banana()
-    # No hole where a body surface was dropped. The only surface edges are the
-    # shaft tube's rings (radius 15.9) where it meets the end faces (y = -100,
-    # 700) and ends inside the body (y = 0, 600): the tube is a separate solid,
-    # and with the axial range these rings are no longer in the non-wind area.
-    mid = s.vertices[s.surface_edges].mean(axis=1)
-    assert np.abs(np.hypot(mid[:, 0], mid[:, 2]) - 15.9).max() < 0.5
-    ring = np.abs(mid[:, 1, None] - np.array([-100.0, 0.0, 600.0, 700.0]))
-    assert ring.min(axis=1).max() < 0.01
+    # No hole where a body surface was dropped and no surface edge at all: the
+    # shaft tube's rings where it meets the end faces lie in the non-wind area.
+    assert len(s.surface_edges) == 0
     v = s.vertices[np.hypot(s.vertices[:, 0], s.vertices[:, 2]) > 20]
     np.testing.assert_allclose(v.min(axis=0), [-100, -100, -200], atol=1)
     np.testing.assert_allclose(v.max(axis=0), [100, 700, 50], atol=1)
@@ -102,17 +98,18 @@ def test_banana_keeps_the_body_closed_and_whole():
 
 def test_banana_non_wind_area_is_the_shafts_only():
     # The straight axis comes within r of the body's inner side in the middle; the
-    # axial range keeps the whole body (end faces included) windable.
+    # axial range keeps the body windable (the end faces beyond r).
     s = banana()
     c, _ = _centroids_and_areas(s)
     y = c[:, 1]
-    body = (y >= -100.01) & (y <= 700.01)
+    body = (y > BANANA_RANGE[0]) & (y < BANANA_RANGE[1])
     assert not s.nonwind[body].any()
     near_axis = np.hypot(c[:, 0], c[:, 2]) < R_NONWIND
     assert (near_axis & body & (y > 100) & (y < 500)).any()  # the patch now wound
-    shafts = (y < BANANA_RANGE[0]) | (y > BANANA_RANGE[1])
-    assert np.array_equal(s.nonwind[shafts], near_axis[shafts])
-    assert "outside axial -100.5 to 700.5 mm" in s.summary()
+    assert np.array_equal(s.nonwind[~body], near_axis[~body])
+    end_faces = (np.abs(y + 100) < 0.01) | (np.abs(y - 700) < 0.01)
+    assert not s.nonwind[end_faces & ~near_axis].any()
+    assert "outside axial -97.5 to 697.5 mm" in s.summary()
 
 
 def _assert_identical(a, b):
@@ -142,23 +139,27 @@ def test_banana_save_load_round_trip_is_identical(tmp_path):
     _assert_identical(s, Surface.load(tmp_path / "surface.npz"))
 
 
-def test_summary_lists_the_dropped_cad_surfaces():
+def test_summary_lists_the_dropped_cad_surfaces_and_enclosed_faces():
     s = banana()
-    faces = sum(d["faces"] for d in s.dropped)
-    area = sum(d["area"] for d in s.dropped)
+    whole = [d for d in s.dropped if "surface" in d]
+    (enclosed,) = [d for d in s.dropped if d.get("kind") == "enclosed"]
+    faces = sum(d["faces"] for d in whole)
+    area = sum(d["area"] for d in whole)
     assert all(d["faces"] > 0 and d["area"] > 0 for d in s.dropped)
     text = s.summary()
-    assert (
-        f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]['surface']}, " in text
-    )
+    assert f"dropped CAD surfaces: {len(whole)} ({whole[0]['surface']}, " in text
     assert f"; {faces} faces, {area:.0f} mm²)" in text
+    assert f"; enclosed faces: {enclosed['faces']} ({enclosed['area']:.0f} mm²)" in text
 
 
 def test_banana_spine_runs_through_the_body_and_the_shafts():
     s = banana()
     st, c = s.spine_stations, s.spine_centroids
     assert st.min() <= -295 and st.max() >= 895  # shaft end to shaft end
-    assert np.all(np.diff(st) == 5)  # every station has a closed section
+    # Every station has a closed section, except possibly one on an end face: the
+    # plane there cuts the jagged ring left by the shaft tube's enclosed faces.
+    missing = set(np.arange(st.min(), st.max() + 1, 5.0)) - set(st)
+    assert missing <= {-100.0, 700.0}
     # Shafts; a plane on the end face cuts just below it (y = -100: the shaft).
     shaft = (st <= -100) | (st > 700)
     assert np.hypot(c[shaft, 0], c[shaft, 2]).max() < 0.5
@@ -170,21 +171,18 @@ def test_banana_spine_runs_through_the_body_and_the_shafts():
         assert (centroid[[0, 2]] < slab[:, [0, 2]].max(axis=0) - 5).all(), station
 
 
-def test_banana_spine_ignores_the_shaft_tube_hidden_in_the_body():
-    # 100 mm of each shaft tube (radius 15.9) stays inside the body, from its end
-    # face (y = -100, 700) to y = 0, 600: an inner loop of those sections.
+def test_banana_drops_the_shaft_tube_hidden_in_the_body():
+    # 100 mm of each shaft tube (radius 15.9) runs inside the body, from its end
+    # face (y = -100, 700) to y = 0, 600. Its CAD surface is kept (most of it sticks
+    # out), but these faces are fully enclosed: dropped and listed.
     s = banana()
     tri = s.vertices[s.faces]
     y = tri[..., 1]
     tube = (np.abs(np.hypot(tri[..., 0], tri[..., 2]) - 15.9) < 0.1).all(axis=1)
-    inside = ((y.min(1) > -99.9) & (y.max(1) < 0.1)) | (
-        (y.min(1) > 599.9) & (y.max(1) < 699.9)
-    )
-    hidden = tube & inside
-    assert hidden.sum() > 1000
-    without = spine(s.vertices, s.faces[~hidden], s.axis_point, s.axis_dir, 5.0)
-    np.testing.assert_array_equal(without[0], s.spine_stations)
-    np.testing.assert_allclose(without[1], s.spine_centroids, atol=1e-9)
+    inside = ((y.min(1) > -99) & (y.max(1) < 1)) | ((y.min(1) > 599) & (y.max(1) < 699))
+    assert not (tube & inside).any()
+    (enclosed,) = [d for d in s.dropped if d.get("kind") == "enclosed"]
+    assert enclosed["area"] == pytest.approx(2 * 2 * np.pi * 15.9 * 100, rel=0.05)
 
 
 # Mandrel analysis (P2) of the banana: no known answer, invariants only.
