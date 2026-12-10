@@ -1,0 +1,130 @@
+"""Winding surface (notebook 02, P1) from real STEP mandrels: the visibility test.
+
+Invariant tests (no known answer) at the default 5 mm planning mesh: the parts a
+tow can touch are kept, bores, pockets, inner tubes and dowels dropped. Checked
+by geometry of the kept faces, through `build_surface` only.
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
+
+from digital_thread.planning import build_surface, summary
+
+DATA = Path(__file__).parents[1] / "demoData"
+BANANA = DATA / "Banana 1.STEP"
+DUMMIE = DATA / "WindingDummie.step"  # not committed
+MESH = 5.0  # mm
+R_NONWIND = 20.0  # mm: the banana's shafts (radius 15.9), the dummie's top hole
+SURFACES = {}
+
+
+def surface(file, axis):
+    if file not in SURFACES:
+        SURFACES[file] = build_surface(file, axis, R_NONWIND, mesh_size=MESH)
+    return SURFACES[file]
+
+
+def banana():
+    return surface(BANANA, ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+
+
+def dummie():
+    if not DUMMIE.is_file():
+        pytest.skip("WindingDummie.step is not committed")
+    return surface(DUMMIE, ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
+
+
+def _centroids_and_areas(s):
+    tri = s.vertices[s.faces]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    return tri.mean(axis=1), np.linalg.norm(n, axis=1) / 2
+
+
+# Banana: frame of the STEP, winding axis +Y through the origin.
+DOWELS = [  # bounding boxes of the five dowels (xmin, ymin, zmin, xmax, ymax, zmax)
+    (72, 75, -78, 78, 107, -72),
+    (-78, 75, -78, -72, 107, -72),
+    (72, 493, -78, 78, 525, -72),
+    (-78, 493, -78, -72, 525, -72),
+    (-3, 280, -188, 3, 312, -182),
+]
+
+
+def test_banana_drops_the_dowels():
+    c, _ = _centroids_and_areas(banana())
+    for box in DOWELS:
+        lo, hi = np.array(box[:3]) - 1.0, np.array(box[3:]) + 1.0
+        assert not np.all((c > lo) & (c < hi), axis=1).any(), box
+
+
+def test_banana_drops_the_off_axis_inner_tube():
+    # Gal tube 31.8 x 1.2 along Y at x = 0, z = -100, y = 103 ... 403.
+    c, _ = _centroids_and_areas(banana())
+    near = (np.hypot(c[:, 0], c[:, 2] + 100) < 17) & (c[:, 1] > 102) & (c[:, 1] < 404)
+    assert not near.any()
+    assert banana().dropped  # and the dropped CAD surfaces are listed
+
+
+@pytest.mark.parametrize("outside", ["y > 700.5", "y < -100.5"])
+def test_banana_keeps_the_on_axis_shafts(outside):
+    c, area = _centroids_and_areas(banana())
+    y = c[:, 1]
+    beyond = y > 700.5 if outside.startswith("y >") else y < -100.5
+    shaft = beyond & (np.abs(np.hypot(c[:, 0], c[:, 2]) - 15.75) < 0.75)
+    # 200 mm of each tube (radius 15.9) stick out of the body.
+    assert area[shaft].sum() == pytest.approx(2 * np.pi * 15.9 * 200, rel=0.02)
+
+
+def test_banana_keeps_the_body_closed_and_whole():
+    s = banana()
+    assert len(s.surface_edges) == 0  # no hole where a body surface was dropped
+    v = s.vertices[np.hypot(s.vertices[:, 0], s.vertices[:, 2]) > 20]
+    np.testing.assert_allclose(v.min(axis=0), [-100, -100, -200], atol=1)
+    np.testing.assert_allclose(v.max(axis=0), [100, 700, 50], atol=1)
+
+
+def test_banana_two_runs_are_identical():
+    a = banana()
+    b = build_surface(BANANA, (a.axis_point, a.axis_dir), R_NONWIND, mesh_size=MESH)
+    for name, value in vars(a).items():
+        if isinstance(value, np.ndarray):
+            assert np.array_equal(value, getattr(b, name)), name
+        else:
+            assert value == getattr(b, name), name
+
+
+def test_summary_lists_the_dropped_cad_surfaces():
+    s = banana()
+    assert f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]}, " in summary(s)
+
+
+# WindingDummie: one solid about +Z; barrel R125 z 0..185, dome 185..300, bore R70
+# z 0..262 closed by a plane at z = 262, four pockets in the wall, annulus at z = 0.
+
+
+def test_dummie_drops_bore_end_plane_and_pockets():
+    c, _ = _centroids_and_areas(dummie())
+    rho, z = np.hypot(c[:, 0], c[:, 1]), c[:, 2]
+    above = z > 0.5
+    assert not (above & (z < 185) & (rho < 124)).any()  # bore wall, pockets
+    assert not (above & (z < 275) & (rho < 80)).any()  # bore, its end plane
+
+
+def test_dummie_keeps_barrel_dome_and_annulus():
+    s = dummie()
+    c, area = _centroids_and_areas(s)
+    rho, z = np.hypot(c[:, 0], c[:, 1]), c[:, 2]
+    barrel = (np.abs(rho - 125) < 0.5) & (z < 185)
+    assert area[barrel].sum() == pytest.approx(2 * np.pi * 125 * 185, rel=0.01)
+    assert z.max() > 299  # the dome up to its top hole
+    assert (np.abs(z) < 0.01).any()  # the annulus
+    # The only surface edges are the inner rims of the annulus: the barrel's top
+    # (dome) and bottom (annulus) edges are closed.
+    ends = s.vertices[s.surface_edges]
+    assert len(ends) > 0
+    assert np.abs(ends[..., 2]).max() < 0.01
+    assert np.hypot(ends[..., 0], ends[..., 1]).max() < 124

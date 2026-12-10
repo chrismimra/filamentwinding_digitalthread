@@ -1,8 +1,8 @@
 """Winding surface (notebook 02, P1): mandrel file, winding axis, non-wind radius
 -> the planning mesh with everything later slices rely on.
 
-Package only (not in the notebook): remeshing, non-wind mask, surface edges, file
-I/O and the summary. Spine, curvature and build-up are copies of notebook cells
+Package only (not in the notebook): remeshing, visibility, non-wind mask, surface
+edges, file I/O and the summary. Spine, curvature and build-up are copies of notebook cells
 and fill the optional fields of `Surface` (None until computed).
 
 Frame and units as in notebook 01: the STEP frame of the mandrel, mm.
@@ -18,6 +18,10 @@ import numpy as np
 
 TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
 STEP_SUFFIXES = {".step", ".stp"}
+# Visibility test: a face is visible if most of these rays escape.
+VISIBILITY_RAYS = 15  # fixed directions, odd so there is no tie
+VISIBILITY_CONE = 30.0  # degrees, half-angle of the cone about the outward normal
+VISIBILITY_OFFSET = 0.01  # mm, ray origins lie this far off the face
 
 
 @dataclass
@@ -37,7 +41,7 @@ class Surface:
     surface_edges: np.ndarray  # (k, 2) vertex indices of open edges outside it
     settings: dict  # mandrel_file, r_nonwind, mesh_size, fit_radius, station_spacing
     input_hash: str  # of the mandrel file's bytes, the axis and the settings
-    dropped: list = field(default_factory=list)  # dropped CAD surfaces (STEP)
+    dropped: list = field(default_factory=list)  # dropped CAD surface tags (STEP)
     # Curvature (ticket 4)
     vertex_normals: np.ndarray | None = None  # (n, 3)
     face_normals: np.ndarray | None = None  # (m, 3)
@@ -75,8 +79,11 @@ class Surface:
 def build_surface(
     mandrel_file, axis, r_nonwind, mesh_size=5, fit_radius=None, station_spacing=5
 ) -> Surface:
-    """The winding surface of a mandrel (STL; STEP follows in P1 ticket 2).
+    """The winding surface of a mandrel (STEP or STL).
 
+    Only the faces a tow can touch are kept (visibility test: most rays in a cone
+    about the outward normal escape); on STEP whole CAD surfaces are kept or
+    dropped, by area majority of their faces, and the dropped ones are listed.
     `axis` is (point, direction) or the folder of a calibration bundle (its
     `calibration.json` gives `axis_point` and `axis_dir`). `r_nonwind` is the
     radius of the non-wind cylinder around the axis (None: no non-wind area).
@@ -95,11 +102,16 @@ def build_surface(
     }
     suffix = mandrel_file.suffix.lower()
     if suffix in STEP_SUFFIXES:
-        raise NotImplementedError("STEP mandrels come with P1 ticket 2; give an STL")
-    if suffix != ".stl":
+        vertices, faces, tags = _read_step(mandrel_file, mesh_size)
+        scene = vertices, faces
+    elif suffix == ".stl":
+        scene = _read_stl(mandrel_file)
+        vertices, faces = _split_long_edges(*scene, mesh_size)
+        tags = None
+    else:
         raise ValueError(f"mandrel must be STEP or STL, not {mandrel_file.name}")
-    vertices, faces = _read_stl(mandrel_file)
-    vertices, faces = _split_long_edges(vertices, faces, mesh_size)
+    keep, dropped = _winding_faces(vertices, faces, tags, scene)
+    vertices, faces = _compact(vertices, faces[keep])
 
     nonwind = _nonwind(vertices, faces, point, direction, r_nonwind)
     return Surface(
@@ -111,6 +123,7 @@ def build_surface(
         surface_edges=_surface_edges(vertices, faces, point, direction, r_nonwind),
         settings=settings,
         input_hash=_input_hash(mandrel_file, point, direction, settings),
+        dropped=dropped,
     )
 
 
@@ -146,6 +159,82 @@ def _read_stl(file):
     if len(faces) == 0:
         raise ValueError(f"no triangles in {file}")
     return np.asarray(mesh.vertices, dtype=float), faces
+
+
+def _read_step(file, mesh_size):
+    """Vertices, outward faces and CAD surface tag per face of a STEP mandrel,
+    meshed at the mesh size; vertices shared by neighbouring CAD surfaces merged."""
+    from digital_thread.step_import import step_to_mesh
+
+    vertices, faces, normals, tags = step_to_mesh(
+        file, mesh_size=mesh_size, min_size=mesh_size, surface_tags=True
+    )
+    # gmsh does not orient the triangles; the CAD normals are outward.
+    flip = np.sum(_face_normals(vertices, faces) * normals[faces].sum(axis=1), 1) < 0
+    faces[flip] = faces[flip][:, ::-1]
+    vertices, inverse = np.unique(vertices, axis=0, return_inverse=True)
+    return vertices, inverse.reshape(-1)[faces], tags
+
+
+def _face_normals(vertices, faces):
+    """Unnormalised face normals (twice the area), by the right-hand rule."""
+    tri = vertices[faces]
+    return np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+
+
+def _cone_directions(n_rays, half_angle):
+    """Fixed unit directions about +Z, spread evenly over the solid angle of the
+    cone (Fibonacci spiral), as (x, y, z) in the frame (t1, t2, normal)."""
+    i = np.arange(n_rays) + 0.5
+    cos_t = 1 - (1 - np.cos(np.radians(half_angle))) * i / n_rays
+    sin_t = np.sqrt(1 - cos_t**2)
+    phi = i * np.pi * (3 - np.sqrt(5))  # golden angle
+    return np.stack([sin_t * np.cos(phi), sin_t * np.sin(phi), cos_t], axis=1)
+
+
+def _visible(vertices, faces, scene):
+    """Per face: most rays of the visibility cone, cast from just off its
+    centroid, escape the scene mesh (Open3D ray casting, float32)."""
+    import open3d as o3d
+
+    raycasting = o3d.t.geometry.RaycastingScene()
+    raycasting.add_triangles(
+        o3d.core.Tensor(scene[0].astype(np.float32)),
+        o3d.core.Tensor(scene[1].astype(np.uint32)),
+    )
+    n = _face_normals(vertices, faces)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
+    # Tangent frame: n x (the coordinate axis least aligned with n).
+    t1 = np.cross(n, np.eye(3)[np.argmin(np.abs(n), axis=1)])
+    t1 /= np.maximum(np.linalg.norm(t1, axis=1, keepdims=True), 1e-300)
+    t2 = np.cross(n, t1)
+    origins = vertices[faces].mean(axis=1) + VISIBILITY_OFFSET * n
+    escaped = np.zeros(len(faces), dtype=np.int64)
+    for x, y, z in _cone_directions(VISIBILITY_RAYS, VISIBILITY_CONE):
+        rays = np.hstack([origins, x * t1 + y * t2 + z * n]).astype(np.float32)
+        escaped += ~raycasting.test_occlusions(o3d.core.Tensor(rays)).numpy()
+    return 2 * escaped > VISIBILITY_RAYS
+
+
+def _winding_faces(vertices, faces, tags, scene):
+    """Face mask of the winding surface and the dropped CAD surface tags.
+
+    STL (`tags` None): the visible faces. STEP: the faces of every CAD surface
+    whose visible faces hold most of its area.
+    """
+    visible = _visible(vertices, faces, scene)
+    if tags is None:
+        return visible, []
+    area = np.linalg.norm(_face_normals(vertices, faces), axis=1)
+    surfaces, index = np.unique(tags, return_inverse=True)
+    kept = 2 * np.bincount(index, area * visible) > np.bincount(index, area)
+    return kept[index], [int(t) for t in surfaces[~kept]]
+
+
+def _compact(vertices, faces):
+    """Drop the vertices no face uses and renumber the faces."""
+    used, inverse = np.unique(faces, return_inverse=True)
+    return vertices[used], inverse.reshape(-1, 3).astype(np.int64)
 
 
 def _split_long_edges(vertices, faces, mesh_size):
@@ -282,7 +371,8 @@ def summary(surface: Surface) -> str:
     lines = [
         f"Surface of {settings['mandrel_file']} (planning mesh {settings['mesh_size']:g} mm)",
         f"  {len(s.faces)} faces, {len(s.vertices)} vertices",
-        "  dropped CAD surfaces: " + (", ".join(map(str, s.dropped)) or "none"),
+        f"  dropped CAD surfaces: {len(s.dropped)}"
+        + (f" ({', '.join(map(str, s.dropped))})" if s.dropped else ""),
     ]
     edges = f"  surface edges: {_loops(s.surface_edges)} loops"
     if len(s.surface_edges):

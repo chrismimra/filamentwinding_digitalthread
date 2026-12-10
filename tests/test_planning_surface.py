@@ -146,3 +146,18 @@ def test_summary_names_faces_surface_edges_and_non_wind_share():
     assert f"{len(surface('cylinder').faces)} faces" in text
     assert "surface edges: 2 loops" in text
     assert "non-wind: 0.0 % of faces" in text
+
+
+@pytest.mark.parametrize("name", ["cylinder", "elliptic", "vessel", "torus", "dimple"])
+def test_visibility_keeps_every_face_of_the_synthetic_mandrels(name):
+    # Dimple cap and torus inner side included: the planning mesh covers the STL.
+    s = surface(name)
+    v, f = ref.load(name).mesh()
+
+    def area(vertices, faces):
+        tri = vertices[faces]
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        return np.linalg.norm(n, axis=1).sum() / 2
+
+    assert area(s.vertices, s.faces) == pytest.approx(area(v, f), rel=1e-9)
+    assert s.dropped == []

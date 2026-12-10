@@ -11,10 +11,18 @@ import gmsh
 import numpy as np
 
 
-def step_to_mesh(step_file, keep=lambda name, bbox: True, mesh_size=4.0):
+def step_to_mesh(
+    step_file,
+    keep=lambda name, bbox: True,
+    mesh_size=4.0,
+    min_size=1.5,
+    surface_tags=False,
+):
     """(vertices, faces, normals) of the outer surface of the kept volumes.
 
     `keep(name, bbox)` selects volumes (bbox = xmin, ymin, zmin, xmax, ymax, zmax).
+    `mesh_size` and `min_size` bound the element size (mm). With `surface_tags`,
+    a fourth array gives the CAD surface (gmsh tag) of each face.
     """
     gmsh.initialize(interruptible=False)  # no Ctrl+C handler: runs in worker threads
     gmsh.option.setNumber("General.Terminal", 0)
@@ -36,11 +44,11 @@ def step_to_mesh(step_file, keep=lambda name, bbox: True, mesh_size=4.0):
             gmsh.model.occ.fragment(volumes[:1], volumes[1:])
             gmsh.model.occ.synchronize()
         gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size)
-        gmsh.option.setNumber("Mesh.MeshSizeMin", 1.5)
+        gmsh.option.setNumber("Mesh.MeshSizeMin", min_size)
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
         gmsh.model.mesh.generate(2)
 
-        vertices, faces, normals = [], [], []
+        vertices, faces, normals, tags = [], [], [], []
         offset = 0
         for _, surface in gmsh.model.getEntities(2):
             volumes, _ = gmsh.model.getAdjacencies(2, surface)
@@ -62,9 +70,11 @@ def step_to_mesh(step_file, keep=lambda name, bbox: True, mesh_size=4.0):
             for elem_type, nodes in zip(types, elem_nodes, strict=True):
                 if elem_type == 2:  # 3-node triangle
                     faces.append(np.vectorize(index.get)(nodes.reshape(-1, 3)))
+                    tags.append(np.full(len(faces[-1]), surface, dtype=np.int64))
             vertices.append(coords)
             normals.append(n)
             offset += len(node_tags)
     finally:
         gmsh.finalize()
-    return np.vstack(vertices), np.vstack(faces).astype(np.int64), np.vstack(normals)
+    mesh = np.vstack(vertices), np.vstack(faces).astype(np.int64), np.vstack(normals)
+    return (*mesh, np.concatenate(tags)) if surface_tags else mesh
