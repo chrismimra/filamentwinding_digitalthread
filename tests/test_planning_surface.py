@@ -13,7 +13,7 @@ import planning_reference as ref
 import pytest
 from scipy.spatial import cKDTree
 
-from digital_thread.planning import Surface, build_surface, summary
+from digital_thread.planning import Surface, build_surface
 from digital_thread.planning import surface as surface_module
 from digital_thread.planning.curvature import face_areas, gauss_bonnet
 from digital_thread.planning.spine import spine_curve
@@ -152,7 +152,7 @@ def test_input_hash_follows_the_inputs():
 
 
 def test_summary_names_faces_surface_edges_and_non_wind_share():
-    text = summary(surface("cylinder"))
+    text = surface("cylinder").summary()
     assert f"{len(surface('cylinder').faces)} faces" in text
     assert "surface edges: 2 loops" in text
     assert "non-wind: 0.0 % of faces" in text
@@ -191,7 +191,7 @@ def test_stl_hidden_faces_are_dropped_and_listed(tmp_path):
     assert dropped["area"] == pytest.approx(6 * 20**2)
     assert dropped["faces"] > 0
     assert face_areas(s.vertices, s.faces).sum() == pytest.approx(6 * 100**2)
-    assert f"dropped faces: {dropped['faces']} (2400 mm²)" in summary(s)
+    assert f"dropped faces: {dropped['faces']} (2400 mm²)" in s.summary()
 
 
 def _spine(s, axial):

@@ -256,6 +256,14 @@ def test_windability_matches_notebook():
             assert (a is None and b is None) or np.array_equal(a, b)
         assert ours[0][40] is None
         assert np.isnan(ours[1][:40]).any() and (~np.isnan(ours[1][:40])).any()
+    # Sections: windable; non-wind only (None); unwindable and non-wind (none).
+    classes = np.array([0, 3, 2, 3])
+    sets = (classes, np.zeros(4), np.array([90.0, np.nan, np.nan, np.nan]))
+    sets += (np.array([0, 1, 2, 2]), 3)
+    ours, theirs = analysis.section_alpha(*sets), nb["section_alpha"](*sets)
+    np.testing.assert_array_equal(ours[1], theirs[1])
+    assert ours[0][1] is None and theirs[0][1] is None
+    assert ours[0][2].shape == theirs[0][2].shape == (0, 2)
     assert analysis.near_edges(vertices, faces, open_edges, 5.0).any()  # STL facets
     assert analysis.CLASSES == nb["CLASSES"]
 

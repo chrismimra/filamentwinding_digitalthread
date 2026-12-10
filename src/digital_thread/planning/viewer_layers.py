@@ -1,0 +1,267 @@
+"""The slices' layers of the viewer (notebook 02, P8a and later slices).
+
+Each slice adds its results to a `viewer.Viewer` through the viewer's public API
+(`add_layer`, `add_stepper`, `set_steps`, `turn`, `labels`, `scalar_layer`,
+`add_panel`, `in_front`), one function per slice:
+
+- `add_tows` (P8a): tow files snapped to the surface and shown as ribbons of tow
+  width; the slider (and the Left/Right keys) steps through their points, each
+  file in turn in file order, the ribbons laid so far shown. With a program the
+  tows are shown in full and turn with the mandrel.
+- `add_program` (P8a): a KUKA program (a Program or a KRL file) split into
+  sub-steps (at most 5 deg of E1 and 5 mm of TCP travel); the slider then steps
+  through these, the mandrel turned to E1 and the TCP (BASE 1) shown as a point
+  with its trail.
+- `add_analysis` (P2): the colour layers "windability" (class per face) and
+  "admissible alpha width" (width of the admissible winding angle range per
+  face), the "region numbers" at the listed concave regions and the analysis
+  summary in the text panel (switchable with the surface summary).
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pyvista as pv
+
+from digital_thread import dataset, geometry
+from digital_thread.planning import kuka
+from digital_thread.planning.analysis import CLASSES, MandrelAnalysis
+from digital_thread.planning.surface import TOW_WIDTH
+
+TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "teal")
+# Windability classes, by class code (analysis.CLASSES).
+CLASS_COLOURS = ("mediumseagreen", "gold", "firebrick", "dimgrey")
+ALPHA_CMAP = "viridis"  # admissible alpha width, 0 to 180 deg
+NONE_COLOUR = "magenta"  # faces that admit no alpha (unwindable, non-wind area)
+
+
+# Tows -----------------------------------------------------------------------
+
+
+@dataclass
+class Tow:
+    """One tow file in the viewer: its points snapped to the surface (STEP frame)
+    and its ribbon, revealed point by point."""
+
+    name: str  # layer name
+    file: Path
+    points: np.ndarray  # (n, 3) mm, on the planning mesh
+    normals: np.ndarray  # (n, 3) unit surface normals
+    offset: int  # global step of its first point
+    mesh: pv.PolyData  # the ribbon as drawn (quads up to the current step)
+    faces: np.ndarray  # all quads of the ribbon (VTK face array)
+
+    def show_up_to(self, i):
+        """Show the ribbon up to global step i (2 quads per segment)."""
+        last = int(np.clip(i - self.offset, 0, len(self.points) - 1))
+        n_cells = 2 * last
+        if self.mesh.n_cells != n_cells:
+            self.mesh.faces = self.faces[: 5 * n_cells]
+
+
+def add_tows(viewer, files, width=TOW_WIDTH):
+    """Tow files (plain X, Y, Z or Point number, X, Y, Z; STEP frame, mm) as
+    ribbons of `width` (mm), one layer per file, appended to `viewer.tows`. The
+    points are snapped to the surface; the ribbon crosses each point in the
+    tangent plane, perpendicular to the path tangent. Without a program the steps
+    run through the points of all files, each in file order; step i shows the
+    ribbons up to point i; ends at the last step (all tows shown). With a program
+    the slider stays the program's and the ribbons are shown in full."""
+    s = viewer.surface
+    scene = geometry.mesh_scene(s.vertices, s.faces)
+    for file in files:
+        file = Path(file)
+        points, normals = geometry.closest_points(
+            s.vertices, s.faces, s.vertex_normals, dataset.read_path(file), scene
+        )
+        mesh = tow_ribbon(points, normals, width)
+        colour = TOW_COLOURS[len(viewer.tows) % len(TOW_COLOURS)]
+        actor = viewer.plotter.add_mesh(mesh, color=colour, smooth_shading=False)
+        viewer.in_front(actor, 3)
+        name = f"tow {file.stem}"
+        while name in viewer.layers:
+            name += "'"
+        tow = Tow(name, file, points, normals, viewer.n_steps, mesh, mesh.faces.copy())
+        viewer.tows.append(tow)
+        viewer.add_layer(name, actor)
+        if viewer.playback is None:
+            viewer.add_stepper(tow.show_up_to)
+            viewer.set_steps(viewer.n_steps + len(points))
+            viewer.step_label = lambda i: _tow_label(viewer, i)
+    viewer.step(viewer.n_steps - 1)
+    return viewer.tows
+
+
+def _tow_label(viewer, i):
+    tow = next(t for t in reversed(viewer.tows) if t.offset <= i)
+    k = i - tow.offset
+    x, y, z = tow.points[k]
+    return (
+        f"step {i} / {viewer.n_steps - 1}\n{tow.name} point {k}"
+        f"  ({x:.1f}, {y:.1f}, {z:.1f}) mm"
+    )
+
+
+def tow_ribbon(points, normals, width):
+    """Ribbon (PolyData of quads) along `points` (n, 3) with unit surface
+    `normals`: three vertices per point (left edge, centre, right edge) across the
+    path in the tangent plane, `width` (mm) apart edge to edge; two quads per
+    segment, in path order (segment j -> cells 2j, 2j + 1)."""
+    points = np.asarray(points, dtype=float)
+    normals = np.asarray(normals, dtype=float)
+    n = len(points)
+    if n < 2:
+        tangent = np.zeros_like(points)
+    else:
+        tangent = np.gradient(points, axis=0)
+    tangent -= np.einsum("ij,ij->i", tangent, normals)[:, None] * normals
+    side = np.cross(normals, tangent)
+    length = np.linalg.norm(side, axis=1, keepdims=True)
+    side = np.divide(side, length, out=np.zeros_like(side), where=length > 0)
+    half = 0.5 * width * side
+    vertices = np.stack([points - half, points, points + half], axis=1).reshape(-1, 3)
+    j = 3 * np.arange(max(n - 1, 0))[:, None]
+    quads = np.concatenate(
+        [
+            np.column_stack([np.full(len(j), 4), j, j + 3, j + 4, j + 1]),
+            np.column_stack([np.full(len(j), 4), j + 1, j + 4, j + 5, j + 2]),
+        ],
+        axis=1,
+    ).reshape(-1, 5)
+    return pv.PolyData(vertices, quads.ravel())
+
+
+# KUKA program -----------------------------------------------------------------
+
+
+@dataclass
+class Playback:
+    """A KUKA program played by the viewer's slider."""
+
+    program: kuka.Program
+    positions: np.ndarray  # (m, 8) sub-steps, axes in kuka.AXES order
+    program_step: np.ndarray  # (m,) program step of each sub-step
+    tcp: pv.PolyData  # the TCP at the current sub-step (BASE 1)
+    trail: pv.PolyData  # the TCP path up to it
+
+    def show(self, viewer, i):
+        """Sub-step i: the TCP and its trail, the mandrel turned to its E1."""
+        self.tcp.points = self.positions[i : i + 1, :3].copy()
+        self.trail.lines = _polyline(i + 1)
+        viewer.turn(self.positions[i, kuka.AXES.index("E1")])
+
+    def label(self, viewer, i):
+        k = self.program_step[i]
+        x, y, z = self.positions[i, :3]
+        return (
+            f"step {i} / {viewer.n_steps - 1}  (program step {k}, line "
+            f"{self.program.lines[k]})\nfold {self.program.folds[k]}\n"
+            f"E1 {viewer.e1:.1f} deg  TCP ({x:.1f}, {y:.1f}, {z:.1f}) mm"
+        )
+
+
+def add_program(viewer, program):
+    """A KUKA program (a kuka.Program or a KRL file) as the viewer's steps: its
+    sub-steps, the mandrel turned to E1, the TCP (BASE 1) as a point with its
+    trail up to the step ("TCP" layer). Sets `viewer.playback`; an empty program
+    adds nothing. Add it before tow files, so that the slider is the program's."""
+    if viewer.playback is not None:
+        raise ValueError("the viewer has a program")
+    program = kuka.read_program(program)
+    if not len(program):
+        return None
+    positions, program_step = kuka.substeps(program.positions)
+    xyz = positions[:, :3]
+    tcp = pv.PolyData(xyz[:1].copy())
+    trail = pv.PolyData(xyz.copy(), lines=_polyline(len(xyz)))
+    p = viewer.plotter
+    viewer.add_layer(
+        "TCP",
+        [
+            p.add_mesh(trail, color="black", line_width=2, render_lines_as_tubes=True),
+            p.add_mesh(tcp, color="red", point_size=12, render_points_as_spheres=True),
+        ],
+        frame="cell",
+    )
+    playback = Playback(program, positions, program_step, tcp, trail)
+    viewer.playback = playback
+    viewer.add_stepper(lambda i: playback.show(viewer, i), first=True)
+    viewer.step_label = lambda i: playback.label(viewer, i)
+    viewer.set_steps(len(positions))
+    return playback
+
+
+def _polyline(n):
+    """Lines of one polyline through the first n points (a point for n = 1)."""
+    ids = np.arange(n) if n > 1 else np.zeros(2, dtype=int)
+    return np.concatenate([[len(ids)], ids])
+
+
+# P2 mandrel analysis --------------------------------------------------------------
+
+
+@dataclass
+class AnalysisView:
+    """The P2 mandrel analysis in the viewer."""
+
+    result: MandrelAnalysis
+    labels: pv.PolyData  # region label points (BASE 1) with their "label" array
+    info: object  # the text panel of the analysis summary
+
+
+def add_analysis(viewer, analysis):
+    """The P2 mandrel analysis of the viewer's surface as layers: "windability"
+    (class per face, with a legend) and "admissible alpha width" (2 x the
+    half-width of the admissible alpha range per face, 0 to 180 deg; faces without
+    an admissible alpha in NONE_COLOUR), both colour layers; "region numbers" (the
+    number of each listed concave region at its label point); its summary in a
+    text panel, switchable with the surface summary ("analysis summary" and
+    "surface summary" layers). Sets `viewer.analysis` to an AnalysisView."""
+    if viewer.analysis is not None:
+        raise ValueError("the viewer has an analysis")
+    if len(analysis.face_class) != len(viewer.surface.faces):
+        raise ValueError("the analysis is not of this surface")
+    p, n = viewer.plotter, len(CLASSES)
+    mesh = viewer.mesh.copy()
+    mesh.cell_data["windability"] = analysis.face_class.astype(float)
+    mesh.cell_data["alpha width"] = 2.0 * analysis.alpha_half
+    actor = p.add_mesh(
+        mesh,
+        scalars="windability",
+        preference="cell",
+        cmap=list(CLASS_COLOURS),
+        clim=(-0.5, n - 0.5),
+        n_colors=n,
+        show_scalar_bar=False,
+    )
+    viewer.in_front(actor)
+    legend = p.add_legend(
+        [list(c) for c in zip(CLASSES, CLASS_COLOURS, strict=True)],
+        bcolor="white",
+        face="rectangle",
+        size=(0.18, 0.14),
+        loc="lower center",
+    )
+    viewer.add_layer("windability", [actor, legend], group="colour")
+    actors = viewer.scalar_layer(
+        mesh.copy(),  # own active scalars per layer
+        "alpha width",
+        f"admissible alpha width (deg; {NONE_COLOUR}: none)",
+        cmap=ALPHA_CMAP,
+        clim=(0.0, 180.0),
+        nan_color=NONE_COLOUR,
+    )
+    viewer.add_layer("admissible alpha width", actors, group="colour", visible=False)
+    labels, actors = viewer.labels(
+        [r.label_point for r in analysis.regions],
+        [str(r.number) for r in analysis.regions],
+    )
+    viewer.add_layer("region numbers", actors)
+    info = viewer.add_panel()
+    viewer.set_info(analysis.summary(), info)
+    viewer.add_layer("analysis summary", info, group="summary")
+    viewer.add_layer("surface summary", viewer.info, group="summary", visible=False)
+    viewer.analysis = AnalysisView(analysis, labels, info)
+    p.render()
+    return viewer.analysis

@@ -126,6 +126,33 @@ class Surface:
             values.update(json.loads(str(data["meta"])))
         return cls(**values)
 
+    def summary(self) -> str:
+        """On-screen text: faces, dropped surfaces or faces, surface edges, spine,
+        non-wind."""
+        settings = self.settings
+        lines = [
+            f"Surface of {settings['mandrel_file']} (planning mesh {settings['mesh_size']:g} mm)",
+            f"  {len(self.faces)} faces, {len(self.vertices)} vertices",
+            _dropped_line(self),
+        ]
+        edges = self.surface_edges
+        line = f"  surface edges: {_loops(edges)} loops"
+        if len(edges):
+            axial = (self.vertices[edges.ravel()] - self.axis_point) @ self.axis_dir
+            line += f" ({len(edges)} edges, axial {axial.min():.1f} to {axial.max():.1f} mm)"
+        lines.append(line)
+        stations = self.spine_stations
+        lines.append(
+            f"  spine: {len(stations)} stations, axial "
+            f"{stations.min():.1f} to {stations.max():.1f} mm"
+        )
+        r = settings["r_nonwind"]
+        lines.append(
+            f"  non-wind: {100 * self.nonwind.mean():.1f} % of faces"
+            + ("" if r is None else f" (r = {r:g} mm)")
+        )
+        return "\n".join(lines)
+
 
 def build_surface(
     mandrel_file,
@@ -461,35 +488,3 @@ def _dropped_line(surface: Surface) -> str:
             f" ({tags}; {size})" if surface.dropped else ""
         )
     return f"  dropped faces: {faces}" + (f" ({area:.0f} mm²)" if faces else "")
-
-
-def summary(surface: Surface) -> str:
-    """On-screen text: faces, dropped surfaces or faces, surface edges, spine,
-    non-wind."""
-    settings = surface.settings
-    lines = [
-        f"Surface of {settings['mandrel_file']} (planning mesh {settings['mesh_size']:g} mm)",
-        f"  {len(surface.faces)} faces, {len(surface.vertices)} vertices",
-        _dropped_line(surface),
-    ]
-    edges = surface.surface_edges
-    line = f"  surface edges: {_loops(edges)} loops"
-    if len(edges):
-        axial = (
-            surface.vertices[edges.ravel()] - surface.axis_point
-        ) @ surface.axis_dir
-        line += (
-            f" ({len(edges)} edges, axial {axial.min():.1f} to {axial.max():.1f} mm)"
-        )
-    lines.append(line)
-    stations = surface.spine_stations
-    lines.append(
-        f"  spine: {len(stations)} stations, axial "
-        f"{stations.min():.1f} to {stations.max():.1f} mm"
-    )
-    r = settings["r_nonwind"]
-    lines.append(
-        f"  non-wind: {100 * surface.nonwind.mean():.1f} % of faces"
-        + ("" if r is None else f" (r = {r:g} mm)")
-    )
-    return "\n".join(lines)

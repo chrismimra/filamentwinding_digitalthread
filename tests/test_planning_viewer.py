@@ -2,8 +2,10 @@
 
 import numpy as np
 import pytest
+import pyvista as pv
 from krl_helper import ply, program
 from planning_reference import DATA, surface
+from test_notebook_reference import PLANNING, notebook_cell
 
 from digital_thread import dataset
 from digital_thread.planning import analyse
@@ -112,7 +114,7 @@ def tow_view(tmp_path):
 
 def _ribbon(v):
     """Edge-centre-edge vertex triples (n, 3, 3) of the first tow's ribbon."""
-    return v.tows[0]["mesh"].points.reshape(-1, 3, 3)
+    return v.tows[0].mesh.points.reshape(-1, 3, 3)
 
 
 def test_tow_ribbon_has_tow_width(tow_view):
@@ -137,13 +139,13 @@ def test_stepping_reveals_the_ribbon_up_to_the_point(tow_view):
     v = tow_view
     assert v.n_steps == 200 and v.layers["tow helix"].visible
     assert v.slider.GetRepresentation().GetMaximumValue() == 199
-    assert v.tows[0]["mesh"].n_cells == 2 * 199  # opens with all tows laid
+    assert v.tows[0].mesh.n_cells == 2 * 199  # opens with all tows laid
     for i in (0, 1, 50, 199):
         v.step(i)
-        assert v.tows[0]["mesh"].n_cells == 2 * i
+        assert v.tows[0].mesh.n_cells == 2 * i
         assert v.slider.GetRepresentation().GetValue() == i
     v.step(500)  # clipped to the last point
-    assert v.tows[0]["mesh"].n_cells == 2 * 199
+    assert v.tows[0].mesh.n_cells == 2 * 199
 
 
 def test_several_tow_files_step_in_turn(tmp_path):
@@ -153,9 +155,9 @@ def test_several_tow_files_step_in_turn(tmp_path):
     v = Viewer(surface("cylinder", None, 5.0), tows=[a, b], off_screen=True)
     assert v.n_steps == 20 and {"tow helix", "tow second"} <= set(v.layers)
     v.step(12)
-    assert [t["mesh"].n_cells for t in v.tows] == [2 * 9, 2 * 2]
+    assert [t.mesh.n_cells for t in v.tows] == [2 * 9, 2 * 2]
     v.step(3)
-    assert [t["mesh"].n_cells for t in v.tows] == [2 * 3, 0]
+    assert [t.mesh.n_cells for t in v.tows] == [2 * 3, 0]
     v.plotter.close()
 
 
@@ -196,14 +198,16 @@ def _mandrel_point(v, point):
 def test_stepping_moves_the_tcp_to_the_parsed_position(program_view):
     v = program_view
     expected = parse_krl(program(ply("Layer_1", HOOP, cycles=2))).positions
-    assert v.n_steps == len(v.positions) > len(expected)  # sub-stepped
+    assert v.n_steps == len(v.playback.positions) > len(expected)  # sub-stepped
     assert v.slider.GetRepresentation().GetMaximumValue() == v.n_steps - 1
     for k in range(len(expected)):
-        i = np.flatnonzero(v.program_step == k)[-1]
+        i = np.flatnonzero(v.playback.program_step == k)[-1]
         v.step(i)
-        np.testing.assert_allclose(v.tcp.points[0], expected[k, :3], atol=1e-9)
+        np.testing.assert_allclose(v.playback.tcp.points[0], expected[k, :3], atol=1e-9)
         assert v.e1 == expected[k, 6]
-        assert v.trail.n_cells == 1 and v.trail.lines[0] == max(i + 1, 2)
+        assert v.playback.trail.n_cells == 1 and v.playback.trail.lines[0] == max(
+            i + 1, 2
+        )
     assert "Layer_1" in v.step_text.GetText(2)
 
 
@@ -217,7 +221,7 @@ def test_mandrel_turns_with_e1_and_the_e1_offset(program_view):
     angle = np.degrees(np.arctan2(-turned[2], turned[0]))  # CCW about +Y from +X
     assert angle == pytest.approx(-30.0)
     assert turned[1] == pytest.approx(100.0)
-    i = np.flatnonzero(v.program_step == 1)[-1]  # E1 = -100: CCW by 100 deg
+    i = np.flatnonzero(v.playback.program_step == 1)[-1]  # E1 = -100: CCW by 100 deg
     v.step(i)
     turned = _mandrel_point(v, point)
     assert np.degrees(np.arctan2(-turned[2], turned[0])) == pytest.approx(70.0)
@@ -237,10 +241,10 @@ def test_tows_turn_with_the_mandrel_and_the_slider_follows_the_program(tmp_path)
         off_screen=True,
     )
     assert v.machine == Machine(e1_offset=10.0)
-    assert v.n_steps == len(v.positions)
+    assert v.n_steps == len(v.playback.positions)
     for i in (0, v.n_steps // 2):
         v.step(i)
-        assert v.tows[0]["mesh"].n_cells == 2 * 199  # in full
+        assert v.tows[0].mesh.n_cells == 2 * 199  # in full
         tow = np.asarray(v.layers["tow helix"].actors[0].user_matrix)
         np.testing.assert_array_equal(tow, v.matrix)
     v.plotter.close()
@@ -286,18 +290,18 @@ def analysis_view(dimple):
 
 def test_dimple_windability_layer_exists_and_region_1_is_labelled(analysis_view):
     v = analysis_view
-    s, analysis = v.surface, v.analysis
+    s, analysis = v.surface, v.analysis.result
     classes = _data(v.layers["windability"].actors[0]).cell_data["windability"]
     np.testing.assert_array_equal(classes, analysis.face_class)
     width = _data(v.layers["admissible alpha width"].actors[0]).cell_data["alpha width"]
     np.testing.assert_array_equal(width, 2 * analysis.alpha_half)
-    assert list(v.region_labels.point_data["label"]) == ["1"]
+    assert list(v.analysis.labels.point_data["label"]) == ["1"]
     assert all(_shown(v.layers["region numbers"]))
     # on the dimple: a face of region 1, at E1 = 0 the label is at its STEP point
     centroids = s.vertices[s.faces[analysis.regions[0].faces]].mean(axis=1)
-    distance = np.linalg.norm(centroids - v.region_labels.points[0], axis=1)
+    distance = np.linalg.norm(centroids - v.analysis.labels.points[0], axis=1)
     assert distance.min() < 1e-9
-    assert "Mandrel analysis" in v.analysis_info.GetText(3)
+    assert "Mandrel analysis" in v.analysis.info.GetText(3)
     assert v.layers["analysis summary"].visible
     v.layers["surface summary"].visible = True
     assert not v.layers["analysis summary"].visible
@@ -314,14 +318,16 @@ def test_analysis_colour_layers_share_the_colour_slot(analysis_view):
 
 def test_analysis_layers_turn_with_the_mandrel(analysis_view):
     v = analysis_view
-    label = v.region_labels.points[0].copy()
+    label = v.analysis.labels.points[0].copy()
     v.set_machine(Machine(e1_offset=30.0))
     for name in ("windability", "admissible alpha width"):
         matrix = np.asarray(v.layers[name].actors[0].user_matrix)
         np.testing.assert_array_equal(matrix, v.matrix)
     m = np.asarray(v.matrix)
-    np.testing.assert_allclose(v.region_labels.points[0], m[:3, :3] @ label + m[:3, 3])
-    assert np.linalg.norm(v.region_labels.points[0] - label) > 1.0
+    np.testing.assert_allclose(
+        v.analysis.labels.points[0], m[:3, :3] @ label + m[:3, 3]
+    )
+    assert np.linalg.norm(v.analysis.labels.points[0] - label) > 1.0
 
 
 def test_command_line_adds_the_analysis(tmp_path):
@@ -330,3 +336,30 @@ def test_command_line_adds_the_analysis(tmp_path):
     args += ["0", "--cache", str(tmp_path), "--screenshot", str(png), "--analyse"]
     assert viewer_module.main(args) == 0
     assert png.is_file()
+
+
+def test_p2_usage_cell_runs_on_the_dimple_off_screen(tmp_path, monkeypatch, capsys):
+    # The notebook's P2 usage cell with only the dimpled cylinder present (banana
+    # and showcase missing), the window off screen. Its plan folder holds the
+    # tests' shared dimple surface (same inputs), so nothing is remeshed.
+    monkeypatch.setattr(pv, "OFF_SCREEN", True)
+    cache = tmp_path / "dimple" / "surface.npz"
+    cache.parent.mkdir()
+    surface("dimple").save(cache)
+    mtime = cache.stat().st_mtime_ns
+    missing = tmp_path / "missing.step"
+    nb = notebook_cell(
+        "# Mandrel analysis (usage)",
+        PLANNING,
+        {
+            "repo": DATA.parents[2],
+            "mandrel_file": missing,
+            "showcase_file": missing,
+            "save_location": tmp_path,
+        },
+    )
+    out = capsys.readouterr().out
+    assert cache.stat().st_mtime_ns == mtime  # loaded from the plan folder
+    assert out.count("Mandrel analysis of") == 1
+    assert out.count("missing.step not found: analysis skipped") == 2
+    assert len(nb["analysis"].regions) == 1 and not nb["analysis"].regions[0].bend

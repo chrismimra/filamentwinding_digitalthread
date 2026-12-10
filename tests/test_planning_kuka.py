@@ -43,6 +43,15 @@ def test_absolute_lin_keeps_e1():
     np.testing.assert_allclose(prog.positions[3:], unrolled(HELICAL), atol=1e-9)
 
 
+def test_absolute_lin_sets_e1_when_given_and_any_assignment_is_an_event():
+    # P7's programs give E1 in absolute LINs and may set other system variables.
+    prog = parse_krl("LIN_REL {E1 -45} C_DIS\n$OV_PRO=50\nLIN {X 1,E1 10} C_DIS")
+    np.testing.assert_allclose(prog.positions[1], [1, 0, 0, 0, 0, 0, 10, 0])
+    assert [(e.kind, e.text, e.line, e.step) for e in prog.events] == [
+        ("assign", "$OV_PRO=50", 2, 0)
+    ]
+
+
 def test_lin_rel_with_some_fields_leaves_the_others():
     body = [
         "LIN {X 10,Y 20,Z 30,A 1,B 2,C 3,E2 4} C_DIS",

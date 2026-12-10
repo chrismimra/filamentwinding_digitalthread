@@ -10,7 +10,8 @@ import planning_reference as ref
 import pytest
 from scipy.spatial import cKDTree
 
-from digital_thread.planning import CLASSES, analyse, summary
+from digital_thread.planning import CLASSES, MandrelAnalysis, analyse
+from digital_thread.planning.analysis import section_alpha
 from digital_thread.planning.curvature import face_areas
 
 
@@ -36,9 +37,9 @@ def test_faces_next_to_the_cylinder_open_ends_are_windable():
 
 # The rim of the dimple is a crease, so the quadric fit (fit radius 3.175 mm at the
 # 1 mm planning mesh) blurs the classes across it: measured, the cap is unwindable
-# from 2.4 mm inside the rim and the cylinder windable from 2.7 mm outside. The
-# ticket's 2 mm is below the fit radius, the feature size the analysis states as not
-# resolved; the test uses that size.
+# from 2.4 mm inside the rim and the cylinder windable from 2.7 mm outside. So the
+# class boundary is checked one fit radius inside and outside the rim, the feature
+# size the analysis states as not resolved (P2 Testing decisions).
 def test_dimple_is_unwindable_inside_the_rim_and_windable_outside():
     s = ref.surface("dimple")
     m = ref.load("dimple")
@@ -63,7 +64,7 @@ def test_non_wind_faces_take_precedence_over_their_curvature():
 def test_summary_shows_counts_and_area_per_class_and_the_unresolved_size():
     s = ref.surface("dimple")
     analysis = analyse(s)
-    text = summary(analysis)
+    text = analysis.summary()
     area = face_areas(s.vertices, s.faces)
     classes = _classes(analysis)
     for name in CLASSES:
@@ -147,7 +148,7 @@ def test_torus_summary_shows_the_minimum_non_bridging_angle_per_section():
     analysis = analyse(s)
     middle = analysis.section_min[5:-5]
     assert np.allclose(middle, 16.6, atol=1.0)
-    text = summary(analysis)
+    text = analysis.summary()
     assert "[-90, -16] ∪ [16, 90]" in text and "minimum non-bridging α 16°" in text
     assert "sections without an admissible α: none" in text
 
@@ -165,10 +166,46 @@ def test_a_section_without_an_admissible_alpha_shows_none_and_is_listed():
     lo, hi = s.spine_stations[empty.min()], s.spine_stations[empty.max() + 1]
     assert m.c[1] - m.rs < lo < hi < m.c[1] + m.rs  # within the cap's axial extent
     assert all(len(analysis.section_alpha[i]) == 0 for i in empty)
-    text = summary(analysis)
+    text = analysis.summary()
     assert f"{lo:.1f} to {hi:.1f} mm: α none, minimum non-bridging α none" in text
     assert f"sections without an admissible α: {lo:.1f} to {hi:.1f} mm" in text
     assert "all α, minimum non-bridging α 0°" in text  # the plain cylinder
+
+
+def test_unwindable_sections_show_none_and_non_wind_sections_are_left_out():
+    # Four 10 mm sections of two faces: windable; non-wind; windable; unwindable
+    # and non-wind. The non-wind section splits the table, so the two windable
+    # sections stay separate rows.
+    classes = np.array([0, 0, 3, 3, 0, 0, 2, 3])
+    section = np.repeat(np.arange(4), 2)
+    centre, half = np.zeros(8), np.where(classes == 0, 90.0, np.nan)
+    sets, minimum = section_alpha(classes, centre, half, section, 4)
+    assert sets[1] is None and sets[3].shape == (0, 2)
+    analysis = MandrelAnalysis(
+        face_class=classes.astype(np.int8),
+        face_area=np.ones(8),
+        alpha_centre=centre,
+        alpha_half=half,
+        spine_stations=np.arange(5) * 10.0,
+        section_alpha=sets,
+        section_min=minimum,
+        regions=[],
+        settings={
+            "mandrel_file": "test.stl",
+            "mesh_size": 1.0,
+            "fit_radius": 3.0,
+            "flatness_tol": 0.0005,
+            "edge_margin": 2.0,
+            "min_depth": 0.5,
+        },
+    )
+    rows = [line.strip() for line in analysis.summary().splitlines()]
+    assert [r for r in rows if r.endswith(("0°", "none")) and " to " in r] == [
+        "0.0 to 10.0 mm: all α, minimum non-bridging α 0°",
+        "20.0 to 30.0 mm: all α, minimum non-bridging α 0°",
+        "30.0 to 40.0 mm: α none, minimum non-bridging α none",
+    ]
+    assert "sections without an admissible α: 30.0 to 40.0 mm" in rows
 
 
 # Concave regions (P2 Specs, Concave regions, Per region, Recommendation rules).
@@ -178,15 +215,14 @@ def test_a_section_without_an_admissible_alpha_shows_none_and_is_listed():
 def test_cylinders_and_vessel_have_no_concave_region(name):
     analysis = analyse(ref.surface(name))
     assert analysis.regions == []
-    assert "bend regions shallower than 0.5 mm): none" in summary(analysis)
+    assert "bend regions shallower than 0.5 mm): none" in analysis.summary()
 
 
 # The depth is measured below the convex hull of the cross-section perpendicular to
 # the winding axis (P2 Specs, Per region). In the plane through the dimple centre the
 # hull bridges the dimple with the chord between the two rim points, which lies
-# R (1 - cos beta) inside the cylinder, so the depth is 5 mm minus that: 3.654 mm.
-# The ticket's 5 mm is the depth below the cylinder (truth.json), which only a hull
-# along the axis gives (author to decide).
+# R (1 - cos beta) inside the cylinder, so the depth is 5 mm minus that: 3.654 mm
+# (P2 Testing decisions; the 5 mm of truth.json is the depth below the cylinder).
 def test_dimple_is_one_region_recommended_for_a_fill_with_its_depth():
     s = ref.surface("dimple")
     m = ref.load("dimple")
@@ -208,8 +244,8 @@ def test_dimple_is_one_region_recommended_for_a_fill_with_its_depth():
     assert m.c[1] - m.rs <= region.stations[0] < region.stations[1] <= m.c[1] + m.rs
     # The dimple faces +Z: body angle -90 deg (counter-clockwise about +Y from X).
     assert region.angles[0] < -90 < region.angles[1]
-    assert f"1: stations {region.stations[0]:.1f} to " in summary(analysis)
-    assert fill in summary(analysis)
+    assert f"1: stations {region.stations[0]:.1f} to " in analysis.summary()
+    assert fill in analysis.summary()
 
 
 def test_torus_is_one_bend_region_on_the_inner_side_wound_only_within_its_angles():
@@ -228,4 +264,4 @@ def test_torus_is_one_bend_region_on_the_inner_side_wound_only_within_its_angles
     assert region.text == (
         "wind only with α in [-90, -17] ∪ [17, 90] or declare a non-wind area"
     )
-    assert "1: bend region, stations " in summary(analysis)
+    assert "1: bend region, stations " in analysis.summary()

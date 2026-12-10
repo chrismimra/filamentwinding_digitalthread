@@ -80,13 +80,19 @@ def pixel_rays(cal: Calibration) -> np.ndarray:
     return rays / np.linalg.norm(rays, axis=-1, keepdims=True)
 
 
-def _scene(cal: Calibration):
+def mesh_scene(vertices, faces):
+    """Open3D raycasting scene of a triangle mesh (float32), for `cast` and
+    `closest_points`; build it once for many queries on one mesh."""
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(
-        o3d.core.Tensor(cal.mesh_vertices.astype(np.float32)),
-        o3d.core.Tensor(cal.mesh_faces.astype(np.uint32)),
+        o3d.core.Tensor(np.asarray(vertices).astype(np.float32)),
+        o3d.core.Tensor(np.asarray(faces).astype(np.uint32)),
     )
     return scene
+
+
+def _scene(cal: Calibration):
+    return mesh_scene(cal.mesh_vertices, cal.mesh_faces)
 
 
 def cast(cal: Calibration, origins, directions, scene=None):
@@ -122,17 +128,26 @@ def cast(cal: Calibration, origins, directions, scene=None):
 
 
 def closest_on_mesh(cal: Calibration, points, scene=None):
-    """Closest mesh point and interpolated unit normal for each query point.
+    """Closest point on the calibration mesh and interpolated unit normal for each
+    query point (`closest_points` on the mesh of `cal`)."""
+    return closest_points(
+        cal.mesh_vertices, cal.mesh_faces, cal.mesh_normals, points, scene
+    )
+
+
+def closest_points(vertices, faces, normals, points, scene=None):
+    """Closest point on the mesh (vertices, faces) and unit normal interpolated
+    from the vertex `normals` for each query point (k, 3).
 
     Open3D (float32) finds the triangle; the point is projected onto that
-    triangle's plane in float64.
+    triangle's plane in float64. `scene`: the `mesh_scene` of the mesh, if built.
     """
-    scene = scene or _scene(cal)
+    scene = scene or mesh_scene(vertices, faces)
     points = np.asarray(points, dtype=float)
     query = o3d.core.Tensor(points.astype(np.float32))
     ids = scene.compute_closest_points(query)["primitive_ids"].numpy().astype(np.int64)
-    tri = cal.mesh_faces[ids]
-    v = cal.mesh_vertices
+    tri = faces[ids]
+    v = vertices
     v0, e1, e2 = v[tri[:, 0]], v[tri[:, 1]] - v[tri[:, 0]], v[tri[:, 2]] - v[tri[:, 0]]
     plane_n = np.cross(e1, e2)
     plane_n /= np.linalg.norm(plane_n, axis=1, keepdims=True)
@@ -144,7 +159,7 @@ def closest_on_mesh(cal: Calibration, points, scene=None):
     w1, w2 = np.einsum("ij,ij->i", w, e1), np.einsum("ij,ij->i", w, e2)
     det = d11 * d22 - d12 * d12
     b1, b2 = (d22 * w1 - d12 * w2) / det, (d11 * w2 - d12 * w1) / det
-    n = cal.mesh_normals
+    n = normals
     normal = (
         (1 - b1 - b2)[:, None] * n[tri[:, 0]]
         + b1[:, None] * n[tri[:, 1]]

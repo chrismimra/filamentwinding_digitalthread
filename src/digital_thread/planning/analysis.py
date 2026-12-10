@@ -7,7 +7,7 @@ from the nearest interior face, non-wind faces from the P1 mask; per spine secti
 the admissible angles and the minimum non-bridging winding angle; per concave region
 the depth below the convex hull of the cross-section, the blocked angles and the
 design options. Package only: grouping the concave faces into numbered regions with
-their location, `MandrelAnalysis`, `analyse` and the summary.
+their location and label point, `MandrelAnalysis` with its summary, `analyse`.
 """
 
 from dataclasses import dataclass
@@ -78,7 +78,8 @@ def admissible_alpha(k1, k2, d1, normals, tangents, tol):
     h = 90 (every alpha), unwindable faces h = NaN (none).
 
     Euler's formula k_n = k1 cos^2 theta + k2 sin^2 theta, theta from d1; a direction
-    bridges where k_n > tol, so the saddle's non-bridging directions are
+    bridges where k_n > tol (the bridging condition of Fu et al. 2017, eq. 9-10, with
+    the outward normal), so the saddle's non-bridging directions are
     tan^2 theta >= (k1 - tol) / (tol - k2) (tan^2 theta >= k1 / -k2 for tol = 0),
     an interval of half-width 90 - theta0 around the second principal direction.
     alpha is the angle from the spine tangent projected onto the face to the tow
@@ -133,17 +134,22 @@ def intersection(centre, half):
 
 def section_alpha(classes, centre, half, face_section, n_sections):
     """Per spine section the admissible alpha intervals (k, 2) of its windable and
-    restricted faces (intersection; None for a section without such faces) and the
-    minimum non-bridging winding angle (s,): the smallest |alpha| of that set (Man et
-    al. 2025), NaN for an empty set or no faces."""
+    restricted faces (intersection; empty for a section whose other faces are all
+    unwindable; None for a section entirely in the non-wind area or without faces)
+    and the minimum non-bridging winding angle (s,): the smallest |alpha| of that set
+    (Man et al. 2025), NaN for an empty set or None."""
     open_faces = (classes == WINDABLE) | (classes == RESTRICTED)
+    wound = classes != NONWIND
     intervals, minimum = [], np.full(n_sections, np.nan)
     for i in range(n_sections):
-        mask = open_faces & (face_section == i)
-        if not mask.any():
+        here = face_section == i
+        if not (wound & here).any():
             intervals.append(None)
             continue
+        mask = open_faces & here
         sets = intersection(centre[mask], half[mask])
+        if not mask.any():  # only unwindable faces: no alpha admitted
+            sets = np.empty((0, 2))
         intervals.append(sets)
         if len(sets):
             inside = (sets[:, 0] <= 0) & (sets[:, 1] >= 0)
@@ -241,6 +247,9 @@ class ConcaveRegion:
     options: tuple  # recommended options: "wind", "fill", "non-wind"
     bend: bool  # shallower than the minimum depth: never filled
     text: str  # the recommendation
+    # (3,) STEP point for its number (viewer): the centroid of its face nearest to
+    # the area-weighted centroid of its faces, so on the region also when curved
+    label_point: np.ndarray
 
 
 @dataclass
@@ -257,8 +266,9 @@ class MandrelAnalysis:
     alpha_half: np.ndarray  # (m,) deg
     spine_stations: np.ndarray  # (s,) axial coordinate, mm
     # Per section: admissible alpha intervals (k, 2) in [-90, 90] deg of its windable
-    # and restricted faces, None if it has none; minimum non-bridging alpha, NaN for
-    # an empty set or no such faces.
+    # and restricted faces, empty if its other faces are all unwindable, None if it
+    # lies entirely in the non-wind area; minimum non-bridging alpha, NaN for an
+    # empty set or None.
     section_alpha: list
     section_min: np.ndarray  # (s - 1,) deg
     # Concave regions of at least MIN_REGION_AREA, numbered from 1.
@@ -275,6 +285,69 @@ class MandrelAnalysis:
         """The admissible alpha of one face as intervals [(lo, hi), ...] in [-90, 90]."""
         sets = intersection(self.alpha_centre[[face]], self.alpha_half[[face]])
         return [(float(lo), float(hi)) for lo, hi in sets]
+
+    def summary(self) -> str:
+        """On-screen text: faces and area per class, the spine-section table
+        (station range, admissible alpha, minimum non-bridging alpha; neighbouring
+        sections with the same row joined, sections entirely in the non-wind area
+        left out), the sections without an admissible alpha, the concave regions,
+        the feature size not resolved."""
+        settings = self.settings
+        total = self.face_area.sum()
+        mesh = f"planning mesh {settings['mesh_size']:g} mm"
+        lines = [f"Mandrel analysis of {settings['mandrel_file']} ({mesh})"]
+        for code, name in enumerate(CLASSES):
+            mask = self.face_class == code
+            area = self.face_area[mask].sum()
+            lines.append(
+                f"  {name}: {mask.sum()} faces, {area:.0f} mm² "
+                f"({100 * area / total:.1f} %)"
+            )
+        rows = []  # [first station, last station, text, empty]; None: a gap
+        stations = self.spine_stations
+        for i, (sets, minimum) in enumerate(
+            zip(self.section_alpha, self.section_min, strict=True)
+        ):
+            if sets is None:  # entirely non-wind: left out
+                rows.append(None)
+                continue
+            text = _alpha_text(sets, minimum)
+            if rows and rows[-1] is not None and rows[-1][2] == text:
+                rows[-1][1] = stations[i + 1]
+            else:
+                rows.append([stations[i], stations[i + 1], text, len(sets) == 0])
+        rows = [row for row in rows if row is not None]
+        lines.append("  spine sections (admissible α from the spine tangent, deg):")
+        lines += [f"    {lo:.1f} to {hi:.1f} mm: {text}" for lo, hi, text, _ in rows]
+        empty = [f"{lo:.1f} to {hi:.1f} mm" for lo, hi, _, e in rows if e]
+        lines.append(
+            f"  sections without an admissible α: {'; '.join(empty) or 'none'}"
+        )
+        lines.append(
+            f"  concave regions (from {MIN_REGION_AREA:g} mm², bend regions "
+            f"shallower than {settings['min_depth']:g} mm): "
+            f"{len(self.regions) or 'none'}"
+        )
+        for r in self.regions:
+            kind = "bend region, " if r.bend else ""
+            start, end = r.angles
+            depth = "not measured" if np.isnan(r.depth) else f"{r.depth:.2f} mm"
+            lines.append(
+                f"    {r.number}: {kind}stations {r.stations[0]:.1f} to "
+                f"{r.stations[1]:.1f} mm, angle {start:.0f}° to "
+                f"{(end + 180) % 360 - 180:.0f}° ({end - start:.0f}° wide), area "
+                f"{r.area:.0f} mm², depth {depth}, blocked α "
+                f"{_interval_text(r.blocked, False)}: {r.text}"
+            )
+        lines.append(
+            f"  features smaller than {settings['fit_radius']:.1f} mm (the fit "
+            "radius) are not resolved"
+        )
+        lines.append(
+            f"  flatness tolerance {settings['flatness_tol']:g} /mm, "
+            f"edge margin {settings['edge_margin']:g} mm"
+        )
+        return "\n".join(lines)
 
 
 MIN_REGION_AREA = 40.0  # mm^2: smaller concave regions are not listed
@@ -326,6 +399,24 @@ def _interval_text(sets, inward):
     return " ∪ ".join(parts)
 
 
+def _alpha_text(sets, minimum):
+    """Row text of a section: its admissible alpha (rounded inwards to whole
+    degrees, so a shown angle is admitted) and the minimum non-bridging alpha."""
+    if len(sets) == 0:
+        return "α none, minimum non-bridging α none"
+    if len(sets) == 1 and sets[0, 0] == -90.0 and sets[0, 1] == 90.0:
+        return "all α, minimum non-bridging α 0°"
+    alpha = _interval_text(sets, True)
+    return f"α {alpha}, minimum non-bridging α {np.ceil(minimum):.0f}°"
+
+
+def _label_point(centroids, area):
+    """The centroid (3,) of the face nearest to the area-weighted centroid of the
+    faces (centroids (k, 3), areas (k,))."""
+    mean = np.average(centroids, axis=0, weights=area)
+    return centroids[np.argmin(np.linalg.norm(centroids - mean, axis=1))]
+
+
 def _recommendation_text(options, admissible, depth, area):
     text = {
         "wind": f"wind only with α in {_interval_text(admissible, True)}",
@@ -343,7 +434,8 @@ def concave_regions(surface, face_class, centre, half, face_area, min_depth):
     area = np.bincount(label[concave], face_area[concave], minlength=n)
     listed = area >= MIN_REGION_AREA
     a, e1, e2 = axis_frame(surface.axis_dir)
-    rel = surface.vertices[surface.faces].mean(axis=1) - surface.axis_point
+    centroids = surface.vertices[surface.faces].mean(axis=1)
+    rel = centroids - surface.axis_point
     body = np.degrees(np.arctan2(rel @ e2, rel @ e1))
     stations = np.asarray(surface.spine_stations, float)
     by_label = np.argsort(label, kind="stable")
@@ -396,6 +488,7 @@ def concave_regions(surface, face_class, centre, half, face_area, min_depth):
                 options=options,
                 bend="fill" not in options,
                 text=_recommendation_text(options, admissible, depth[number], area[i]),
+                label_point=_label_point(centroids[f], face_area[f]),
             )
         )
     return regions
@@ -449,76 +542,3 @@ def analyse(
         regions=concave_regions(surface, face_class, centre, half, area, min_depth),
         settings=settings,
     )
-
-
-def _alpha_text(sets, minimum):
-    """Row text of a section: its admissible alpha (rounded inwards to whole
-    degrees, so a shown angle is admitted) and the minimum non-bridging alpha."""
-    if sets is None:
-        return "no windable or restricted face"
-    if len(sets) == 0:
-        return "α none, minimum non-bridging α none"
-    if len(sets) == 1 and sets[0, 0] == -90.0 and sets[0, 1] == 90.0:
-        return "all α, minimum non-bridging α 0°"
-    parts = []
-    for lo, hi in sets:
-        lo_in, hi_in = np.ceil(lo), np.floor(hi)
-        parts.append(
-            f"[{lo_in:.0f}, {hi_in:.0f}]" if lo_in <= hi_in else f"[{lo:.1f}, {hi:.1f}]"
-        )
-    return f"α {' ∪ '.join(parts)}, minimum non-bridging α {np.ceil(minimum):.0f}°"
-
-
-def summary(analysis: MandrelAnalysis) -> str:
-    """On-screen text: faces and area per class, the spine-section table (station
-    range, admissible alpha, minimum non-bridging alpha; neighbouring sections with
-    the same row joined), the sections without an admissible alpha, the feature size
-    not resolved."""
-    settings = analysis.settings
-    total = analysis.face_area.sum()
-    mesh = f"planning mesh {settings['mesh_size']:g} mm"
-    lines = [f"Mandrel analysis of {settings['mandrel_file']} ({mesh})"]
-    for code, name in enumerate(CLASSES):
-        mask = analysis.face_class == code
-        area = analysis.face_area[mask].sum()
-        lines.append(
-            f"  {name}: {mask.sum()} faces, {area:.0f} mm² ({100 * area / total:.1f} %)"
-        )
-    rows = []  # [first station, last station, text, empty]
-    stations = analysis.spine_stations
-    for i, (sets, minimum) in enumerate(
-        zip(analysis.section_alpha, analysis.section_min, strict=True)
-    ):
-        text = _alpha_text(sets, minimum)
-        if rows and rows[-1][2] == text:
-            rows[-1][1] = stations[i + 1]
-        else:
-            empty = sets is not None and len(sets) == 0
-            rows.append([stations[i], stations[i + 1], text, empty])
-    lines.append("  spine sections (admissible α from the spine tangent, deg):")
-    lines += [f"    {lo:.1f} to {hi:.1f} mm: {text}" for lo, hi, text, _ in rows]
-    empty = [f"{lo:.1f} to {hi:.1f} mm" for lo, hi, _, e in rows if e]
-    lines.append(f"  sections without an admissible α: {'; '.join(empty) or 'none'}")
-    lines.append(
-        f"  concave regions (from {MIN_REGION_AREA:g} mm², bend regions shallower "
-        f"than {settings['min_depth']:g} mm): {len(analysis.regions) or 'none'}"
-    )
-    for r in analysis.regions:
-        kind = "bend region, " if r.bend else ""
-        start, end = r.angles
-        depth = "not measured" if np.isnan(r.depth) else f"{r.depth:.2f} mm"
-        lines.append(
-            f"    {r.number}: {kind}stations {r.stations[0]:.1f} to "
-            f"{r.stations[1]:.1f} mm, angle {start:.0f}° to {(end + 180) % 360 - 180:.0f}° "
-            f"({end - start:.0f}° wide), area {r.area:.0f} mm², depth {depth}, "
-            f"blocked α {_interval_text(r.blocked, False)}: {r.text}"
-        )
-    lines.append(
-        f"  features smaller than {settings['fit_radius']:.1f} mm (the fit radius) "
-        "are not resolved"
-    )
-    lines.append(
-        f"  flatness tolerance {settings['flatness_tol']:g} /mm, "
-        f"edge margin {settings['edge_margin']:g} mm"
-    )
-    return "\n".join(lines)

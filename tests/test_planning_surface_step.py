@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
 
-from digital_thread.planning import CLASSES, Surface, analyse, build_surface, summary
+from digital_thread.planning import CLASSES, Surface, analyse, build_surface
 from digital_thread.planning.spine import spine
 
 DATA = Path(__file__).parents[1] / "demoData"
@@ -114,7 +114,7 @@ def test_summary_lists_the_dropped_cad_surfaces():
     faces = sum(d["faces"] for d in s.dropped)
     area = sum(d["area"] for d in s.dropped)
     assert all(d["faces"] > 0 and d["area"] > 0 for d in s.dropped)
-    text = summary(s)
+    text = s.summary()
     assert (
         f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]['surface']}, " in text
     )
@@ -168,7 +168,7 @@ def test_banana_analysis_gives_every_face_one_class_and_regions_of_concave_faces
         names = np.asarray(CLASSES)[analysis.face_class[region.faces]]
         assert np.isin(names, ["restricted", "unwindable"]).all()
         assert region.area >= 40.0
-    text = summary(analysis)
+    text = analysis.summary()
     assert all(f"    {r.number}: " in text for r in analysis.regions)
 
 
@@ -192,7 +192,7 @@ def test_banana_analysis_two_runs_are_identical():
                 assert np.array_equal(value, other), name
             else:
                 assert repr(value) == repr(other), name  # NaN depth too
-    assert summary(a) == summary(b)
+    assert a.summary() == b.summary()
 
 
 # WindingDummie: one solid about +Z; barrel R125 z 0..185, dome 185..300, bore R70
