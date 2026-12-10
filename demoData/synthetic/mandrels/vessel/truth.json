@@ -1,0 +1,24 @@
+{
+  "name": "vessel",
+  "shape": "vessel",
+  "parameters": {
+    "radius": 50.0,
+    "cylinder_length": 300.0,
+    "dome_radius": 50.0,
+    "polar_opening_radius": 15.0
+  },
+  "axis": {
+    "point": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "direction": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  "normals": "outward",
+  "units": "mm"
+}

@@ -1,0 +1,23 @@
+{
+  "name": "elliptic",
+  "shape": "elliptic",
+  "parameters": {
+    "semi_axis_x": 60.0,
+    "semi_axis_z": 40.0,
+    "length": 400.0
+  },
+  "axis": {
+    "point": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "direction": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  "normals": "outward",
+  "units": "mm"
+}

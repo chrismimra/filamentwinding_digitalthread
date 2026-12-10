@@ -1,0 +1,23 @@
+{
+  "name": "torus",
+  "shape": "torus",
+  "parameters": {
+    "bend_radius": 400.0,
+    "tube_radius": 40.0,
+    "sweep_deg": 60.0
+  },
+  "axis": {
+    "point": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "direction": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  "normals": "outward",
+  "units": "mm"
+}
