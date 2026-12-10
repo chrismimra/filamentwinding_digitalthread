@@ -188,3 +188,32 @@ def test_unmatched_for_raises_with_line_number(body):
     line = text.splitlines().index(body[0]) + 1
     with pytest.raises(KRLError, match=rf"line {line}\b"):
         parse_krl(text)
+
+
+# Sub-steps ----------------------------------------------------------------------
+
+
+def test_substeps_respect_the_limits_and_hit_every_position():
+    from digital_thread.planning.kuka import substeps
+
+    p = np.array(
+        [
+            [-150, 410, 0, 0, 0, 0, 0, 25],
+            [-150, 410, 0, 0, 0, 0, 0, 25],  # no move: one sub-step
+            [-150, 430, 0, 0, 0, 0, -12, 20],  # 20 mm, 12 deg: travel decides
+            [-150, 431, 0, 10, 0, 0, -372, 20],  # 360 deg: E1 decides
+            [-120, 431, 40, 0, 0, 0, -372, -76],  # 50 mm, no E1
+        ]
+    )
+    sub, step = substeps(p)
+    d = np.diff(sub, axis=0)
+    assert np.abs(d[:, AXES.index("E1")]).max() <= 5 + 1e-9
+    assert np.linalg.norm(d[:, :3], axis=1).max() <= 5 + 1e-9
+    assert len(sub) == 1 + 1 + 4 + 72 + 10
+    ends = np.flatnonzero(np.r_[np.diff(step), 1])  # last sub-step of each step
+    np.testing.assert_array_equal(step[ends], np.arange(len(p)))
+    np.testing.assert_array_equal(sub[ends], p)  # exactly
+    # Linear in all axes: each sub-step lies on its move, evenly spaced.
+    move = np.diff(sub[ends[2] : ends[3] + 1], axis=0)
+    np.testing.assert_allclose(move, np.tile((p[3] - p[2]) / 72, (72, 1)), atol=1e-9)
+    assert substeps(np.zeros((0, 8)))[0].shape == (0, 8)

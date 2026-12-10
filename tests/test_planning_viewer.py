@@ -2,10 +2,13 @@
 
 import numpy as np
 import pytest
+from krl_helper import ply, program
 from planning_reference import DATA, surface
 
 from digital_thread import dataset
 from digital_thread.planning import viewer as viewer_module
+from digital_thread.planning.cell import Machine
+from digital_thread.planning.kuka import parse_krl
 from digital_thread.planning.viewer import Viewer
 
 P1_LAYERS = {
@@ -160,5 +163,101 @@ def test_command_line_takes_tow_files(tmp_path):
     args = [str(DATA / "cylinder" / "mesh.stl"), "--axis", "0", "0", "0", "0", "1"]
     args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
     args += ["--tow", str(_helix_file(tmp_path))]
+    assert viewer_module.main(args) == 0
+    assert png.is_file()
+
+
+# KUKA program in the cell frame -------------------------------------------------
+
+# Rows (X, Y, Z, A, B, C, E1, E2) of a short hoop on the cylinder: the TCP 30 mm
+# off the surface at +X, E1 decreasing by 100 deg per move.
+HOOP = [
+    [80, 100, 0, 0, 0, 0, 0, 0],
+    [80, 112, 0, 0, 0, 0, -100, 0],
+    [80, 124, 3, 0, 0, 0, -200, 0],
+]
+
+
+@pytest.fixture
+def program_view():
+    text = program(ply("Layer_1", HOOP, cycles=2))
+    v = Viewer(surface("cylinder", None, 5.0), program=parse_krl(text), off_screen=True)
+    yield v
+    v.plotter.close()
+
+
+def _mandrel_point(v, point):
+    """Where the winding surface layer draws the STEP point `point` (BASE 1)."""
+    m = np.asarray(v.layers["winding surface"].actors[0].user_matrix)
+    return m[:3, :3] @ point + m[:3, 3]
+
+
+def test_stepping_moves_the_tcp_to_the_parsed_position(program_view):
+    v = program_view
+    expected = parse_krl(program(ply("Layer_1", HOOP, cycles=2))).positions
+    assert v.n_steps == len(v.positions) > len(expected)  # sub-stepped
+    assert v.slider.GetRepresentation().GetMaximumValue() == v.n_steps - 1
+    for k in range(len(expected)):
+        i = np.flatnonzero(v.program_step == k)[-1]
+        v.step(i)
+        np.testing.assert_allclose(v.tcp.points[0], expected[k, :3], atol=1e-9)
+        assert v.e1 == expected[k, 6]
+        assert v.trail.n_cells == 1 and v.trail.lines[0] == max(i + 1, 2)
+    assert "Layer_1" in v.step_text.GetText(2)
+
+
+def test_mandrel_turns_with_e1_and_the_e1_offset(program_view):
+    v = program_view
+    point = np.array([50.0, 100.0, 0.0])  # body angle 0 on the cylinder
+    v.step(0)  # E1 = 0: body angle 0 faces +X
+    np.testing.assert_allclose(_mandrel_point(v, point), point, atol=1e-9)
+    v.set_machine(Machine(e1_offset=30.0))
+    turned = _mandrel_point(v, point)
+    angle = np.degrees(np.arctan2(-turned[2], turned[0]))  # CCW about +Y from +X
+    assert angle == pytest.approx(-30.0)
+    assert turned[1] == pytest.approx(100.0)
+    i = np.flatnonzero(v.program_step == 1)[-1]  # E1 = -100: CCW by 100 deg
+    v.step(i)
+    turned = _mandrel_point(v, point)
+    assert np.degrees(np.arctan2(-turned[2], turned[0])) == pytest.approx(70.0)
+    tcp = np.asarray(v.layers["TCP"].actors[1].user_matrix)
+    np.testing.assert_array_equal(tcp, np.eye(4))  # the TCP stays in BASE 1
+
+
+def test_tows_turn_with_the_mandrel_and_the_slider_follows_the_program(tmp_path):
+    text = program(ply("Layer_1", HOOP))
+    machine = tmp_path / "machine.json"
+    Machine(e1_offset=10.0).save(machine)
+    v = Viewer(
+        surface("cylinder", None, 5.0),
+        tows=[_helix_file(tmp_path)],
+        program=text_file(tmp_path, text),
+        machine=machine,
+        off_screen=True,
+    )
+    assert v.machine == Machine(e1_offset=10.0)
+    assert v.n_steps == len(v.positions)
+    for i in (0, v.n_steps // 2):
+        v.step(i)
+        assert v.tows[0]["mesh"].n_cells == 2 * 199  # in full
+        tow = np.asarray(v.layers["tow helix"].actors[0].user_matrix)
+        np.testing.assert_array_equal(tow, v.matrix)
+    v.plotter.close()
+
+
+def text_file(folder, text):
+    path = folder / "program.src"
+    path.write_text(text)
+    return path
+
+
+def test_command_line_takes_a_program_and_a_machine(tmp_path):
+    png = tmp_path / "view.png"
+    machine = tmp_path / "machine.json"
+    Machine(y_offset=-50.0).save(machine)
+    args = [str(DATA / "cylinder" / "mesh.stl"), "--axis", "0", "0", "0", "0", "1"]
+    args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
+    args += ["--program", str(text_file(tmp_path, program(ply("L", HOOP))))]
+    args += ["--machine", str(machine)]
     assert viewer_module.main(args) == 0
     assert png.is_file()

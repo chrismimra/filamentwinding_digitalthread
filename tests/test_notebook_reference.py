@@ -22,6 +22,7 @@ from digital_thread import (
     tow_matching,
 )
 from digital_thread.planning import analysis, buildup, curvature, spine
+from digital_thread.planning.cell import cell_transform
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
 PLANNING = NOTEBOOK.with_name("02_PathPlanningNotebook.ipynb")
@@ -302,3 +303,21 @@ def test_concave_regions_match_notebook():
         "wind",
         "fill",
     )
+
+
+def test_cell_frame_matches_notebook():
+    nb = notebook_cell("# Cell frame", PLANNING)
+    # A tilted axis, an axis along X (the other zero direction) and every flag.
+    axes = [
+        (np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03])),
+        (np.array([0.0, 5.0, 0.0]), np.array([-2.0, 0.1, 0.0])),
+    ]
+    for point, direction in axes:
+        for flip in (False, True):
+            for sign in (-1, 1):
+                args = (point, direction, 120.0, flip, 37.0, sign, -1234.5)
+                ours = cell_transform(*args)
+                np.testing.assert_array_equal(ours, nb["cell_transform"](*args))
+                rotation = ours[:3, :3]
+                np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+                assert np.linalg.det(rotation) == pytest.approx(1.0)

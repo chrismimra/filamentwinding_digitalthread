@@ -15,7 +15,8 @@ program in order, as the controller would, starting from all axes 0:
   comments and `C_DIS` are ignored;
 - anything else raises `KRLError` naming the line.
 
-P8a's viewer plays the result; P7's round trip parses its generated programs back.
+P8a's viewer plays the result, split by `substeps` into sub-steps of at most 5 deg
+of E1 and 5 mm of TCP travel; P7's round trip parses its generated programs back.
 """
 
 import re
@@ -166,3 +167,39 @@ def parse_krl(text):
         lines=np.array(lines, dtype=int),
         events=events,
     )
+
+
+MAX_E1_STEP = 5.0  # deg of E1 per sub-step
+MAX_TCP_STEP = 5.0  # mm of TCP travel per sub-step
+
+
+def substeps(positions, max_e1=MAX_E1_STEP, max_travel=MAX_TCP_STEP):
+    """Split each move of `positions` (n, 8) into sub-steps of at most `max_e1`
+    (deg) of E1 and `max_travel` (mm) of TCP travel, linear in all axes as a LIN
+    moves them together. Returns the sub-step positions (m, 8) and, per sub-step,
+    the index of the program step it moves towards. Sub-step 0 is program step 0;
+    the last sub-step of each move is its program position exactly."""
+    p = np.asarray(positions, dtype=float).reshape(-1, len(AXES))
+    if len(p) == 0:
+        return p.copy(), np.zeros(0, dtype=int)
+    d = np.diff(p, axis=0)
+    e1 = AXES.index("E1")
+    n = np.ceil(
+        np.maximum(
+            np.abs(d[:, e1]) / max_e1, np.linalg.norm(d[:, :3], axis=1) / max_travel
+        )
+    )
+    n = np.maximum(n, 1).astype(int)  # sub-steps per move
+    move = np.repeat(np.arange(len(d)), n)  # move of each sub-step after the first
+    k = np.arange(len(move)) - np.repeat(np.cumsum(n) - n, n) + 1  # 1 .. n per move
+    out = np.vstack([p[:1], p[move] + (k / n[move])[:, None] * d[move]])
+    out[np.cumsum(n)] = p[1:]  # exactly the program positions
+    return out, np.concatenate([[0], move + 1])
+
+
+def read_program(source):
+    """A Program from a Program or the path of a KRL file (ANSI text)."""
+    if isinstance(source, Program):
+        return source
+    with open(source, encoding="latin-1") as f:
+        return parse_krl(f.read())

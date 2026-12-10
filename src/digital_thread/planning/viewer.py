@@ -9,13 +9,22 @@ slot this way).
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
         [--r-nonwind R] [--mesh-size H] [--cache FOLDER] [--tow FILE ...]
+        [--program FILE] [--machine FILE]
 
 Tow files (`tows=`, `add_tows`) are snapped to the surface and shown as ribbons of
 tow width; the slider (and the Left/Right keys) steps through their points, each
 file in turn in file order, the ribbons laid so far shown.
 
-Frame and units: the STEP frame of the mandrel, mm. The cell frame (BASE 1) comes
-with the KUKA program (P8a ticket 4).
+A KUKA program (`program=`, a Program or a KRL file) is split into sub-steps (at
+most 5 deg of E1 and 5 mm of TCP travel); the slider then steps through these, the
+mandrel turned to E1 and the TCP shown as a point with its trail. With a program
+the tows are shown in full and turn with the mandrel.
+
+Frame and units: the cell frame BASE 1, mm and deg. `machine` (a Machine, a
+`machine.json` path or None for the defaults) places the mandrel: every layer of
+the mandrel (surface layers, tows, later slices' layers) is drawn through the
+STEP -> BASE 1 transform at the current E1 (E1 = 0 without a program); the TCP
+layer is in BASE 1 itself.
 """
 
 import argparse
@@ -28,6 +37,7 @@ import numpy as np
 import pyvista as pv
 
 from digital_thread import dataset, geometry
+from digital_thread.planning import cell, kuka
 from digital_thread.planning.surface import TOW_WIDTH, Surface, build_surface, summary
 
 CHECKBOX_SIZE = 20  # px
@@ -62,48 +72,76 @@ class Viewer:
     """3D view of a P1 Surface with switchable layers.
 
     `layers` maps name -> Layer. `step(i)` moves through the steps of the path data
-    (tow points; the KUKA program in a later ticket); without path data it does
-    nothing. `tows` are tow files (see `add_tows`), `tow_width` in mm.
-    `off_screen=True` renders without a window (tests, screenshots).
+    (the program's sub-steps if a program is given, else the tow points); without
+    path data it does nothing. `tows` are tow files (see `add_tows`), `tow_width`
+    in mm. `program` is a kuka.Program or a KRL file, `machine` a cell.Machine, a
+    `machine.json` path or None (defaults). `off_screen=True` renders without a
+    window (tests, screenshots).
     """
 
     def __init__(
-        self, surface: Surface, tows=(), tow_width=TOW_WIDTH, off_screen=False
+        self,
+        surface: Surface,
+        tows=(),
+        tow_width=TOW_WIDTH,
+        program=None,
+        machine=None,
+        off_screen=False,
     ):
         self.surface = surface
+        self.machine = cell.machine(machine)
+        self.e1 = 0.0  # deg, the mandrel's current E1
+        self.matrix = self.machine.transform(surface.axis_point, surface.axis_dir)
+        self._mandrel_actors = []  # drawn through self.matrix
         self.plotter = pv.Plotter(off_screen=off_screen, notebook=False)
         self.plotter.enable_depth_peeling()
         self.layers: dict[str, Layer] = {}
-        self.n_steps = 0  # path data (later tickets) sets the number of steps
+        self.n_steps = 0  # path data sets the number of steps
         self._steppers = []  # callables step(i) of the layers that move
         self.slider = None
         self.tows = []  # per tow file: name, file, points, normals, offset, mesh
+        self.program = None  # kuka.Program; the slider follows its sub-steps
+        self.positions = np.zeros((0, len(kuka.AXES)))  # sub-steps (m, 8)
+        self.program_step = np.zeros(0, dtype=int)  # program step per sub-step
         self.mesh = _surface_mesh(surface)
         self._add_surface_layers()
         self.info = self.plotter.add_text(
             "", position="upper_right", font_size=8, color="black"
         )
         self.set_info(summary(surface))
-        self.plotter.add_axes(viewport=(0.85, 0.0, 1.0, 0.15))
-        self.plotter.camera_position = "iso"
+        self.plotter.add_axes(viewport=(0.85, 0.0, 1.0, 0.15))  # BASE 1
         self.step_text = self.plotter.add_text(
             "", position="upper_left", font_size=9, color="black"
         )
+        self._steppers.append(self._step_text)
         self.plotter.add_key_event("Right", lambda: self.step(self.current + 1))
         self.plotter.add_key_event("Left", lambda: self.step(self.current - 1))
         self.current = 0
+        if program is not None:
+            self._add_program(kuka.read_program(program))
         if len(tows):
             self.add_tows(tows, tow_width)
+        self.step(self.n_steps - 1)
+        self.plotter.camera_position = "iso"
 
     # Layer registry ---------------------------------------------------------
 
-    def add_layer(self, name, actors, visible=True, group=None):
+    def add_layer(self, name, actors, visible=True, group=None, frame="mandrel"):
         """Register `actors` (one or a list) as the switchable layer `name`, with a
-        checkbox and label in the window. Returns the Layer."""
+        checkbox and label in the window. Their data is in the STEP frame and
+        turns with the mandrel (`frame="mandrel"`) or in BASE 1 (`"cell"`).
+        Returns the Layer."""
         if name in self.layers:
             raise ValueError(f"layer {name!r} exists")
+        if frame not in ("mandrel", "cell"):
+            raise ValueError(f"frame must be 'mandrel' or 'cell', not {frame!r}")
         if not isinstance(actors, (list, tuple)):
             actors = [actors]
+        if frame == "mandrel":
+            for actor in actors:
+                if isinstance(actor, pv.Actor):  # not colour bars or labels
+                    actor.user_matrix = self.matrix
+                    self._mandrel_actors.append(actor)
         layer = Layer(self, name, actors, group)
         self.layers[name] = layer
         y = 10 + (len(self.layers) - 1) * (CHECKBOX_SIZE + CHECKBOX_GAP)  # px
@@ -163,6 +201,20 @@ class Viewer:
             self.slider.GetRepresentation().SetValue(i)
         self.plotter.render()
 
+    def set_machine(self, machine):
+        """Place the mandrel by another Machine (or `machine.json` path)."""
+        self.machine = cell.machine(machine)
+        self._turn(self.e1)
+        self.plotter.render()
+
+    def _turn(self, e1):
+        """Turn the mandrel layers to E1 = e1 (deg)."""
+        self.e1 = float(e1)
+        s = self.surface
+        self.matrix = self.machine.transform(s.axis_point, s.axis_dir, self.e1)
+        for actor in self._mandrel_actors:
+            actor.user_matrix = self.matrix
+
     def _set_steps(self, n):
         """Set the number of steps and the slider's range to it."""
         self.n_steps = n
@@ -189,15 +241,14 @@ class Viewer:
         surface; the ribbon crosses each point in the tangent plane, perpendicular
         to the path tangent. The steps run through the points of all files, each
         in file order; step i shows the ribbons up to point i. Ends at the last
-        step (all tows shown)."""
+        step (all tows shown). With a program the slider stays the program's and
+        the ribbons are shown in full."""
         cal = SimpleNamespace(
             mesh_vertices=self.surface.vertices,
             mesh_faces=self.surface.faces,
             mesh_normals=self.surface.vertex_normals,
         )
         scene = geometry._scene(cal)
-        if self._step_text not in self._steppers:
-            self._steppers.append(self._step_text)
         for file in files:
             file = Path(file)
             points, normals = geometry.closest_on_mesh(
@@ -222,8 +273,9 @@ class Viewer:
             }
             self.tows.append(tow)
             self.add_layer(name, actor)
-            self._steppers.append(lambda i, tow=tow: self._step_tow(tow, i))
-            self._set_steps(self.n_steps + len(points))
+            if self.program is None:
+                self._steppers.append(lambda i, tow=tow: self._step_tow(tow, i))
+                self._set_steps(self.n_steps + len(points))
         self.step(self.n_steps - 1)
 
     def _step_tow(self, tow, i):
@@ -235,14 +287,55 @@ class Viewer:
             mesh.faces = tow["faces"][: 5 * n_cells]
 
     def _step_text(self, i):
-        tow = next(t for t in reversed(self.tows) if t["offset"] <= i)
-        k = i - tow["offset"]
-        x, y, z = tow["points"][k]
-        self.step_text.SetText(
-            2,  # upper left
-            f"step {i} / {self.n_steps - 1}\n{tow['name']} point {k}"
-            f"  ({x:.1f}, {y:.1f}, {z:.1f}) mm",
+        if self.program is not None:
+            k = self.program_step[i]
+            x, y, z = self.positions[i, :3]
+            text = (
+                f"step {i} / {self.n_steps - 1}  (program step {k}, line "
+                f"{self.program.lines[k]})\nfold {self.program.folds[k]}\n"
+                f"E1 {self.e1:.1f} deg  TCP ({x:.1f}, {y:.1f}, {z:.1f}) mm"
+            )
+        else:
+            tow = next(t for t in reversed(self.tows) if t["offset"] <= i)
+            k = i - tow["offset"]
+            x, y, z = tow["points"][k]
+            text = (
+                f"step {i} / {self.n_steps - 1}\n{tow['name']} point {k}"
+                f"  ({x:.1f}, {y:.1f}, {z:.1f}) mm"
+            )
+        self.step_text.SetText(2, text)  # 2: upper left
+
+    # KUKA program -----------------------------------------------------------
+
+    def _add_program(self, program):
+        """The program's sub-steps as the steps: the mandrel turned to E1, the TCP
+        (BASE 1) as a point with its trail up to the step."""
+        if not len(program):
+            return
+        self.program = program
+        self.positions, self.program_step = kuka.substeps(program.positions)
+        xyz = self.positions[:, :3]
+        self.tcp = pv.PolyData(xyz[:1].copy())
+        self.trail = pv.PolyData(xyz.copy(), lines=_polyline(len(xyz)))
+        self.add_layer(
+            "TCP",
+            [
+                self.plotter.add_mesh(
+                    self.trail, color="black", line_width=2, render_lines_as_tubes=True
+                ),
+                self.plotter.add_mesh(
+                    self.tcp, color="red", point_size=12, render_points_as_spheres=True
+                ),
+            ],
+            frame="cell",
         )
+        self._steppers.insert(0, self._step_program)  # E1 before the step text
+        self._set_steps(len(self.positions))
+
+    def _step_program(self, i):
+        self.tcp.points = self.positions[i : i + 1, :3].copy()
+        self.trail.lines = _polyline(i + 1)
+        self._turn(self.positions[i, kuka.AXES.index("E1")])
 
     def show(self, **kwargs):
         """Open the VTK window (also from the notebook; no browser embedding)."""
@@ -360,6 +453,12 @@ def tow_ribbon(points, normals, width):
     return pv.PolyData(vertices, quads.ravel())
 
 
+def _polyline(n):
+    """Lines of one polyline through the first n points (a point for n = 1)."""
+    ids = np.arange(n) if n > 1 else np.zeros(2, dtype=int)
+    return np.concatenate([[len(ids)], ids])
+
+
 def _lines(vertices, edges):
     """Edges (k, 2) as line segments."""
     edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
@@ -384,21 +483,31 @@ def open_mandrel(
     cache=None,
     tows=(),
     tow_width=TOW_WIDTH,
+    program=None,
+    machine=None,
     off_screen=False,
 ):
     """Viewer of a mandrel file (STEP or STL) and its axis: the surface from
     `build_surface` (loaded from `cache` while its inputs do not change), with
-    the tow files `tows`."""
+    the tow files `tows`, the KUKA `program` and the `machine` placement."""
     surface = build_surface(
         mandrel_file, axis, r_nonwind, mesh_size=mesh_size, cache=cache
     )
-    return Viewer(surface, tows=tows, tow_width=tow_width, off_screen=off_screen)
+    return Viewer(
+        surface,
+        tows=tows,
+        tow_width=tow_width,
+        program=program,
+        machine=machine,
+        off_screen=off_screen,
+    )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m digital_thread.planning.viewer",
-        description="3D viewer of a mandrel's winding surface (notebook 02, P8a).",
+        description="3D viewer of a mandrel's winding surface, tows and KUKA "
+        "program in the cell frame (notebook 02, P8a).",
     )
     parser.add_argument("mandrel", type=Path, help="mandrel file (STEP or STL)")
     parser.add_argument(
@@ -425,6 +534,10 @@ def main(argv=None):
         help="tow file (X,Y,Z or Point number,X,Y,Z), repeatable",
     )
     parser.add_argument("--tow-width", type=float, default=TOW_WIDTH, help="mm")
+    parser.add_argument("--program", type=Path, help="KUKA program (KRL text)")
+    parser.add_argument(
+        "--machine", type=Path, help="machine.json (default: the default values)"
+    )
     parser.add_argument(
         "--screenshot", type=Path, help="render off screen to this PNG, no window"
     )
@@ -444,6 +557,8 @@ def main(argv=None):
         cache=args.cache,
         tows=args.tow,
         tow_width=args.tow_width,
+        program=args.program,
+        machine=args.machine,
         off_screen=args.screenshot is not None,
     )
     if args.screenshot is not None:
