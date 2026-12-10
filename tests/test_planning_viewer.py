@@ -8,7 +8,7 @@ from planning_reference import DATA, surface
 from test_notebook_reference import PLANNING, notebook_cell
 
 from digital_thread import dataset
-from digital_thread.planning import analyse
+from digital_thread.planning import Surface, analyse
 from digital_thread.planning import viewer as viewer_module
 from digital_thread.planning.cell import Machine
 from digital_thread.planning.kuka import parse_krl
@@ -86,6 +86,17 @@ def test_command_line_opens_the_cylinder_offscreen(tmp_path):
     args += ["0", "--cache", str(tmp_path), "--screenshot", str(png)]
     assert viewer_module.main(args) == 0
     assert png.is_file() and (tmp_path / "surface.npz").is_file()
+
+
+def test_command_line_takes_the_non_wind_radius_and_axial_range(tmp_path):
+    args = [str(DATA / "cylinder" / "mesh.stl"), "--axis", "0", "0", "0", "0", "1"]
+    args += ["0", "--r-nonwind", "60", "--nonwind-range", "300", "100"]
+    args += ["--mesh-size", "20", "--cache", str(tmp_path)]
+    args += ["--screenshot", str(tmp_path / "view.png")]
+    assert viewer_module.main(args) == 0
+    settings = Surface.load(tmp_path / "surface.npz").settings
+    assert settings["r_nonwind"] == 60.0
+    assert settings["nonwind_range"] == [100.0, 300.0]
 
 
 # Tow ribbons --------------------------------------------------------------------

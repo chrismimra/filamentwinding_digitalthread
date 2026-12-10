@@ -20,17 +20,22 @@ BANANA = DATA / "Banana 1.STEP"
 DUMMIE = DATA / "WindingDummie.step"  # not committed
 MESH = 5.0  # mm
 R_NONWIND = 20.0  # mm: the banana's shafts (radius 15.9), the dummie's top hole
+# mm: the banana's body (end faces at y = -100 and 700) is windable within r, the
+# shafts beyond it are not (their faces next to the end faces lie 0.03 mm beyond).
+BANANA_RANGE = (-100.5, 700.5)
 SURFACES = {}
 
 
-def surface(file, axis):
+def surface(file, axis, nonwind_range=None):
     if file not in SURFACES:
-        SURFACES[file] = build_surface(file, axis, R_NONWIND, mesh_size=MESH)
+        SURFACES[file] = build_surface(
+            file, axis, R_NONWIND, nonwind_range=nonwind_range, mesh_size=MESH
+        )
     return SURFACES[file]
 
 
 def banana():
-    return surface(BANANA, ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+    return surface(BANANA, ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), BANANA_RANGE)
 
 
 def dummie():
@@ -82,10 +87,32 @@ def test_banana_keeps_the_on_axis_shafts(outside):
 
 def test_banana_keeps_the_body_closed_and_whole():
     s = banana()
-    assert len(s.surface_edges) == 0  # no hole where a body surface was dropped
+    # No hole where a body surface was dropped. The only surface edges are the
+    # shaft tube's rings (radius 15.9) where it meets the end faces (y = -100,
+    # 700) and ends inside the body (y = 0, 600): the tube is a separate solid,
+    # and with the axial range these rings are no longer in the non-wind area.
+    mid = s.vertices[s.surface_edges].mean(axis=1)
+    assert np.abs(np.hypot(mid[:, 0], mid[:, 2]) - 15.9).max() < 0.5
+    ring = np.abs(mid[:, 1, None] - np.array([-100.0, 0.0, 600.0, 700.0]))
+    assert ring.min(axis=1).max() < 0.01
     v = s.vertices[np.hypot(s.vertices[:, 0], s.vertices[:, 2]) > 20]
     np.testing.assert_allclose(v.min(axis=0), [-100, -100, -200], atol=1)
     np.testing.assert_allclose(v.max(axis=0), [100, 700, 50], atol=1)
+
+
+def test_banana_non_wind_area_is_the_shafts_only():
+    # The straight axis comes within r of the body's inner side in the middle; the
+    # axial range keeps the whole body (end faces included) windable.
+    s = banana()
+    c, _ = _centroids_and_areas(s)
+    y = c[:, 1]
+    body = (y >= -100.01) & (y <= 700.01)
+    assert not s.nonwind[body].any()
+    near_axis = np.hypot(c[:, 0], c[:, 2]) < R_NONWIND
+    assert (near_axis & body & (y > 100) & (y < 500)).any()  # the patch now wound
+    shafts = (y < BANANA_RANGE[0]) | (y > BANANA_RANGE[1])
+    assert np.array_equal(s.nonwind[shafts], near_axis[shafts])
+    assert "outside axial -100.5 to 700.5 mm" in s.summary()
 
 
 def _assert_identical(a, b):
@@ -99,7 +126,13 @@ def _assert_identical(a, b):
 
 def test_banana_two_runs_are_identical():
     a = banana()
-    b = build_surface(BANANA, (a.axis_point, a.axis_dir), R_NONWIND, mesh_size=MESH)
+    b = build_surface(
+        BANANA,
+        (a.axis_point, a.axis_dir),
+        R_NONWIND,
+        nonwind_range=BANANA_RANGE,
+        mesh_size=MESH,
+    )
     _assert_identical(a, b)
 
 

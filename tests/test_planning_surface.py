@@ -91,6 +91,69 @@ def test_vessel_polar_openings_inside_the_non_wind_cylinder_give_no_surface_edge
     assert len(surface("vessel", None, mesh_size=5.0).surface_edges) > 0
 
 
+# Axial non-wind range: the cylinder (radius 50, y = 0 ... 400) at a coarse mesh,
+# all of it within the radius.
+COARSE = 20.0
+
+
+def _cylinder(r_nonwind, nonwind_range, cache=None):
+    m = ref.load("cylinder")
+    return build_surface(
+        m.folder / "mesh.stl",
+        (m.axis_point, m.axis_dir),
+        r_nonwind,
+        nonwind_range=nonwind_range,
+        mesh_size=COARSE,
+        cache=cache,
+    )
+
+
+def test_non_wind_area_is_within_the_radius_and_outside_the_axial_range():
+    s = _cylinder(60.0, (100.0, 300.0))
+    y = s.vertices[s.faces].mean(axis=1)[:, 1]
+    assert np.array_equal(s.nonwind, (y < 100) | (y > 300))
+    assert s.nonwind.any() and not s.nonwind.all()
+    # Within the range or beyond the radius: never non-wind.
+    assert not _cylinder(40.0, (100.0, 300.0)).nonwind.any()
+    assert "non-wind: " in s.summary()
+    assert "(r = 60 mm, outside axial 100 to 300 mm)" in s.summary()
+
+
+def test_without_an_axial_range_the_radius_applies_along_the_whole_axis():
+    s = _cylinder(60.0, None)
+    assert s.nonwind.all()
+    assert len(s.surface_edges) == 0
+    assert "(r = 60 mm)" in s.summary()
+
+
+def test_surface_edges_follow_the_axial_range():
+    def ends(s):
+        y = s.vertices[s.surface_edges][..., 1]
+        return sorted({round(float(v)) for v in y.ravel()})
+
+    assert ends(_cylinder(60.0, (100.0, 300.0))) == []  # both ends non-wind
+    assert ends(_cylinder(60.0, (-10.0, 410.0))) == [0, 400]  # both ends windable
+    assert ends(_cylinder(60.0, (100.0, 410.0))) == [400]
+
+
+def test_surface_file_is_rebuilt_when_the_axial_range_changes(tmp_path, monkeypatch):
+    reads = []
+    read_stl = surface_module._read_stl
+    monkeypatch.setattr(
+        surface_module, "_read_stl", lambda file: reads.append(file) or read_stl(file)
+    )
+    built = _cylinder(60.0, (100.0, 300.0), cache=tmp_path)
+    assert (
+        _cylinder(60.0, (100.0, 300.0), cache=tmp_path).input_hash == built.input_hash
+    )
+    assert len(reads) == 1
+    changed = _cylinder(60.0, (100.0, 350.0), cache=tmp_path)
+    assert len(reads) == 2 and changed.input_hash != built.input_hash
+    assert changed.settings["nonwind_range"] == [100.0, 350.0]
+    assert _cylinder(60.0, None, cache=tmp_path).input_hash != built.input_hash
+    assert len(reads) == 3
+
+
 def test_axis_from_a_calibration_bundle(tmp_path):
     point, direction = [1.0, 2.0, 3.0], [0.0, 2.0, 0.0]
     (tmp_path / "calibration.json").write_text(

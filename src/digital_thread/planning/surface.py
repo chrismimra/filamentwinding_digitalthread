@@ -1,5 +1,5 @@
 """Winding surface (notebook 02, P1): mandrel file, winding axis, non-wind radius
--> the planning mesh with everything later slices rely on.
+and range -> the planning mesh with everything later slices rely on.
 
 Package only (not in the notebook): remeshing, visibility, non-wind mask, surface
 edges, file I/O and the summary. Spine, curvature and build-up are copies of
@@ -46,9 +46,10 @@ class Surface:
     faces: np.ndarray  # (m, 3) vertex indices, outward winding
     axis_point: np.ndarray  # (3,) winding axis
     axis_dir: np.ndarray  # (3,) unit; the mandrel turns counter-clockwise about it
-    nonwind: np.ndarray  # (m,) bool: face centroid within r_nonwind of the axis
+    nonwind: np.ndarray  # (m,) bool: face centroid in the non-wind area
     surface_edges: np.ndarray  # (k, 2) vertex indices of open edges outside it
-    settings: dict  # mandrel_file, r_nonwind, mesh_size, fit_radius, station_spacing
+    # mandrel_file, r_nonwind, nonwind_range, mesh_size, fit_radius, station_spacing
+    settings: dict
     input_hash: str  # of the mandrel file's bytes, the axis and the settings
     # Dropped by the visibility test, with face count and area (mm^2) of the mandrel
     # mesh: STEP one entry per CAD surface ("surface": gmsh tag), STL one entry for
@@ -147,9 +148,16 @@ class Surface:
             f"{stations.min():.1f} to {stations.max():.1f} mm"
         )
         r = settings["r_nonwind"]
+        y = settings.get("nonwind_range")
         lines.append(
             f"  non-wind: {100 * self.nonwind.mean():.1f} % of faces"
-            + ("" if r is None else f" (r = {r:g} mm)")
+            + ("" if r is None else f" (r = {r:g} mm")
+            + (
+                ""
+                if r is None or y is None
+                else f", outside axial {y[0]:g} to {y[1]:g} mm"
+            )
+            + ("" if r is None else ")")
         )
         return "\n".join(lines)
 
@@ -158,6 +166,7 @@ def build_surface(
     mandrel_file,
     axis,
     r_nonwind,
+    nonwind_range=None,
     mesh_size=5,
     fit_radius=None,
     station_spacing=5,
@@ -172,8 +181,10 @@ def build_surface(
     spine are computed on the winding surface.
     `axis` is (point, direction) or the path of a calibration bundle (its
     `calibration.json` gives `axis_point` and `axis_dir`); there is no default.
-    `r_nonwind` is the radius of the non-wind cylinder around the axis (None: no
-    non-wind area). `fit_radius` defaults to max(tow width / 2, 2 * mesh size).
+    Non-wind area: a face whose centroid lies within `r_nonwind` of the axis (None:
+    no non-wind area) and, with `nonwind_range` (y0, y1) (mm along the oriented
+    axis from the axis point), outside y0 ... y1; without a range the radius applies
+    along the whole axis. `fit_radius` defaults to max(tow width / 2, 2 * mesh size).
     `cache` (the plan folder, or an .npz path): the surface is loaded from its
     `surface.npz` when the stored input hash matches, else built and saved there.
     """
@@ -184,6 +195,7 @@ def build_surface(
     settings = {
         "mandrel_file": mandrel_file.name,
         "r_nonwind": None if r_nonwind is None else float(r_nonwind),
+        "nonwind_range": _range(nonwind_range),
         "mesh_size": float(mesh_size),
         "fit_radius": float(fit_radius),
         "station_spacing": float(station_spacing),
@@ -210,7 +222,8 @@ def build_surface(
     keep, dropped = _winding_faces(vertices, faces, tags, scene)
     vertices, faces = _compact(vertices, faces[keep])
 
-    nonwind = _nonwind(vertices, faces, point, direction, r_nonwind)
+    centroids = vertices[faces].mean(axis=1)
+    nonwind = _in_nonwind(centroids, point, direction, settings)
     vertex_normals, face_normals, k1, k2, d1 = curvature(vertices, faces, fit_radius)
     stations, centroids, tangents, face_tangents, face_section = spine(
         vertices, faces, point, direction, station_spacing
@@ -221,7 +234,7 @@ def build_surface(
         axis_point=point,
         axis_dir=direction,
         nonwind=nonwind,
-        surface_edges=_surface_edges(vertices, faces, point, direction, r_nonwind),
+        surface_edges=_surface_edges(vertices, faces, point, direction, settings),
         settings=settings,
         input_hash=input_hash,
         dropped=dropped,
@@ -437,22 +450,33 @@ def _distance_to_axis(points, point, direction):
     return np.linalg.norm(d - np.outer(d @ direction, direction), axis=1)
 
 
-def _nonwind(vertices, faces, point, direction, r_nonwind):
-    """Face mask: centroid within r_nonwind of the winding axis."""
-    if r_nonwind is None:
-        return np.zeros(len(faces), dtype=bool)
-    centroids = vertices[faces].mean(axis=1)
-    return _distance_to_axis(centroids, point, direction) < r_nonwind
+def _range(nonwind_range):
+    """Axial range (y0, y1) as a sorted list of floats, or None."""
+    if nonwind_range is None:
+        return None
+    y0, y1 = sorted(float(y) for y in nonwind_range)
+    return [y0, y1]
 
 
-def _surface_edges(vertices, faces, point, direction, r_nonwind):
+def _in_nonwind(points, point, direction, settings):
+    """Mask of points in the non-wind area: within r_nonwind of the winding axis
+    and outside the axial range nonwind_range (if any)."""
+    r, axial_range = settings["r_nonwind"], settings["nonwind_range"]
+    if r is None:
+        return np.zeros(len(points), dtype=bool)
+    inside = _distance_to_axis(points, point, direction) < r
+    if axial_range is not None:
+        axial = (points - point) @ direction
+        inside &= (axial < axial_range[0]) | (axial > axial_range[1])
+    return inside
+
+
+def _surface_edges(vertices, faces, point, direction, settings):
     """Open boundary edges (one face) whose midpoint is outside the non-wind area."""
     edges, _, counts = mesh_edges(faces)
     edges = edges[counts == 1]
-    if r_nonwind is not None:
-        mid = vertices[edges].mean(axis=1)
-        edges = edges[_distance_to_axis(mid, point, direction) >= r_nonwind]
-    return edges
+    mid = vertices[edges].mean(axis=1)
+    return edges[~_in_nonwind(mid, point, direction, settings)]
 
 
 def _input_hash(mandrel_file, point, direction, settings):

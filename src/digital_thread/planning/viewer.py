@@ -14,7 +14,7 @@ program (`add_program`) and the P2 mandrel analysis (`add_analysis`).
 
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
-        [--r-nonwind R] [--mesh-size H] [--cache FOLDER] [--tow FILE ...]
+        [--r-nonwind R] [--nonwind-range Y0 Y1] [--mesh-size H] [--cache FOLDER] [--tow FILE ...]
         [--program FILE] [--machine FILE] [--analyse]
 
 Frame and units: the cell frame BASE 1, mm and deg. `machine` (a Machine, a
@@ -403,6 +403,7 @@ def open_mandrel(
     mandrel_file,
     axis,
     r_nonwind,
+    nonwind_range=None,
     mesh_size=5,
     cache=None,
     tows=(),
@@ -417,7 +418,12 @@ def open_mandrel(
     the tow files `tows`, the KUKA `program` and the `machine` placement; with
     `analyse` also the P2 mandrel analysis (default settings)."""
     surface = build_surface(
-        mandrel_file, axis, r_nonwind, mesh_size=mesh_size, cache=cache
+        mandrel_file,
+        axis,
+        r_nonwind,
+        nonwind_range=nonwind_range,
+        mesh_size=mesh_size,
+        cache=cache,
     )
     return Viewer(
         surface,
@@ -445,6 +451,14 @@ def main(argv=None):
         help="winding axis: X Y Z DX DY DZ (point, direction) or a calibration bundle",
     )
     parser.add_argument("--r-nonwind", type=float, default=None, help="mm")
+    parser.add_argument(
+        "--nonwind-range",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("Y0", "Y1"),
+        help="mm along the axis: the non-wind radius applies only outside it",
+    )
     parser.add_argument("--mesh-size", type=float, default=5.0, help="mm")
     parser.add_argument(
         "--cache",
@@ -485,6 +499,7 @@ def main(argv=None):
         args.mandrel,
         axis,
         args.r_nonwind,
+        nonwind_range=args.nonwind_range,
         mesh_size=args.mesh_size,
         cache=args.cache,
         tows=args.tow,
