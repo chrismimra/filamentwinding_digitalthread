@@ -13,16 +13,18 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from digital_thread.planning.curvature import (
-    _batches,
-    _neighbours,
+    batches,
+    face_areas,
     face_normals,
+    neighbours,
     vertex_normals,
 )
 
 
 def band_faces(vertices, faces, polyline, width):
     """Mask (m,): the faces whose centroid lies within width / 2 of the polyline
-    (p, 3), by the Euclidean distance to its segments (centroid in band)."""
+    (p, 3), by the Euclidean distance to its segments: the centroid-in-band rule
+    of the P1 Specs (Build-up record)."""
     polyline = np.asarray(polyline, dtype=float).reshape(-1, 3)
     a, b = (polyline[:-1], polyline[1:]) if len(polyline) > 1 else (polyline,) * 2
     centroids = vertices[faces].mean(axis=1)
@@ -53,21 +55,18 @@ def vertex_thickness(vertices, faces, thickness, width):
     width: per vertex the area-weighted mean thickness of the faces whose centroid
     lies within width / 2 of it (a disc one tow wide); where no centroid is that
     close (a coarse mesh), of the faces around the vertex."""
-    tri = vertices[faces]
-    area = np.linalg.norm(
-        np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
-    )
-    tree = cKDTree(tri.mean(axis=1))
+    area = face_areas(vertices, faces)
+    tree = cKDTree(vertices[faces].mean(axis=1))
     padded_area = np.append(area, 0.0)
     padded_volume = np.append(area * thickness, 0.0)
 
     def disc(v):
-        index = _neighbours(tree, vertices[v], width / 2)
+        index = neighbours(tree, vertices[v], width / 2)
         return np.stack(
             [padded_volume[index].sum(axis=1), padded_area[index].sum(axis=1)], axis=1
         )
 
-    volume, total = _batches(disc, len(vertices)).T
+    volume, total = batches(disc, len(vertices)).T
     corner = faces.ravel()
     around = np.bincount(corner, np.repeat(area * thickness, 3), len(vertices))
     around_area = np.bincount(corner, np.repeat(area, 3), len(vertices))
@@ -82,8 +81,10 @@ def offset_surface(vertices, faces, vertex_normal, k1, k2, d1, thickness, width)
     accumulated thickness (m,) along its vertex normals, smoothed over `width`.
 
     Normals are recomputed on the offset mesh (vertex normals as Fu et al. 2017
-    eq. 14). The curvatures of a parallel surface at distance t along the normal
-    are k / (1 - k t) with the concave-positive sign (convex cylinder r 50 offset
+    eq. 14). The principal curvatures of a parallel surface at distance t along
+    the normal are k / (1 - k t) with the concave-positive sign, with the same
+    principal directions (do Carmo 1976, Differential Geometry of Curves and
+    Surfaces, Sec. 3-5, exercise on parallel surfaces; convex cylinder r 50 offset
     by 0.1: -1/50 -> -1/50.1); t is the face's smoothed thickness. The map keeps
     the order k1 >= k2 while k t < 1; where it does not, k1 and k2 swap and d1 turns
     to the second principal direction. d1 is projected onto the new face plane.

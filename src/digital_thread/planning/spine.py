@@ -12,17 +12,9 @@ from scipy.interpolate import make_smoothing_spline
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from digital_thread.mapping import axis_frame
+
 PLANE_TOL = 1e-6  # mm: vertices this close to a section plane count as on it
-
-
-def axis_frame(axis_dir):
-    """Unit vectors e1, e2 normal to the winding axis; (e1, e2, axis) is right-handed."""
-    a = np.asarray(axis_dir, dtype=float)
-    a = a / np.linalg.norm(a)
-    zero = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    e1 = zero - (zero @ a) * a
-    e1 /= np.linalg.norm(e1)
-    return e1, np.cross(a, e1)
 
 
 def section_centroid(vertices, faces, axis_point, axis_dir, station):
@@ -37,9 +29,7 @@ def section_centroid(vertices, faces, axis_point, axis_dir, station):
     plane (within PLANE_TOL, e.g. a flat end face of the mandrel) count as above
     it, so the cut is taken just below the station.
     """
-    a = np.asarray(axis_dir, dtype=float)
-    a = a / np.linalg.norm(a)
-    e1, e2 = axis_frame(a)
+    a, e1, e2 = axis_frame(axis_dir)
     h = (vertices - axis_point) @ a - station
     above = h >= -PLANE_TOL
     side = above[faces]
@@ -84,7 +74,10 @@ def section_centroid(vertices, faces, axis_point, axis_dir, station):
     if (degree[label == outer] != 2).any():
         return None
 
-    # Shoelace area and area centroid of the outer loop in the plane (e1, e2).
+    # Area and area centroid of the outer loop in the plane (e1, e2) by the shoelace
+    # formula: A = 1/2 sum(x_i y_j - x_j y_i), C = sum((P_i + P_j)(x_i y_j - x_j y_i)) / 6A
+    # over the segments i -> j (Bourke 1988, Calculating the area and centroid of a
+    # polygon).
     P = np.stack([(p - axis_point) @ e1, (p - axis_point) @ e2], axis=1)[loop == outer]
     Q = np.stack([(q - axis_point) @ e1, (q - axis_point) @ e2], axis=1)[loop == outer]
     cross = P[:, 0] * Q[:, 1] - Q[:, 0] * P[:, 1]
@@ -97,9 +90,7 @@ def spine_curve(stations, centroids, axis_point, axis_dir):
     scipy's make_smoothing_spline) through the station centroids, extended
     linearly beyond the first and last station. Returns curve(axial) -> (points
     (k, 3), unit tangents (k, 3)); the tangents point along the winding axis."""
-    a = np.asarray(axis_dir, dtype=float)
-    a = a / np.linalg.norm(a)
-    e1, e2 = axis_frame(a)
+    a, e1, e2 = axis_frame(axis_dir)
     if len(stations) < 5:
         raise ValueError(f"the spine needs at least 5 stations, found {len(stations)}")
     rel = np.asarray(centroids) - axis_point
@@ -125,9 +116,7 @@ def spine(vertices, faces, axis_point, axis_dir, station_spacing):
     tangents there (s, 3), the spine tangent at each face centroid's axial
     coordinate (m, 3) and each face's spine section (m,): section i lies between
     stations i and i + 1; faces beyond the end stations join the end sections."""
-    a = np.asarray(axis_dir, dtype=float)
-    a = a / np.linalg.norm(a)
-    e1, e2 = axis_frame(a)
+    a, e1, e2 = axis_frame(axis_dir)
     axial = (vertices - axis_point) @ a
     lo, hi = axial[faces].min(axis=1), axial[faces].max(axis=1)
     stations, local = [], []

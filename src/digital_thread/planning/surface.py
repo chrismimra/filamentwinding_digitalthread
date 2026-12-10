@@ -2,22 +2,28 @@
 -> the planning mesh with everything later slices rely on.
 
 Package only (not in the notebook): remeshing, visibility, non-wind mask, surface
-edges, file I/O and the summary. Spine, curvature and build-up are copies of notebook cells
-and fill the optional fields of `Surface` (None until computed).
+edges, file I/O and the summary. Spine, curvature and build-up are copies of
+notebook cells.
 
 Frame and units as in notebook 01: the STEP frame of the mandrel, mm.
 """
 
 import hashlib
 import json
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, fields, replace
 from math import dist
 from pathlib import Path
 
 import numpy as np
 
 from digital_thread.planning import buildup
-from digital_thread.planning.curvature import curvature
+from digital_thread.planning.curvature import (
+    curvature,
+    face_areas,
+    face_frames,
+    face_normals,
+    mesh_edges,
+)
 from digital_thread.planning.spine import spine
 
 TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
@@ -32,9 +38,8 @@ VISIBILITY_OFFSET = 0.01  # mm, ray origins lie this far off the face
 class Surface:
     """The winding surface. Arrays per vertex (n, ...) or per face (m, ...).
 
-    Optional fields are None until the slice that computes them exists; `save`
-    and `load` handle every field generically (arrays in the NPZ, the rest as
-    JSON), so a new field needs only its declaration here.
+    `save` and `load` handle every field generically (arrays in the NPZ, the rest
+    as JSON), so a new field needs only its declaration here.
     """
 
     vertices: np.ndarray  # (n, 3) mm, planning mesh
@@ -45,32 +50,33 @@ class Surface:
     surface_edges: np.ndarray  # (k, 2) vertex indices of open edges outside it
     settings: dict  # mandrel_file, r_nonwind, mesh_size, fit_radius, station_spacing
     input_hash: str  # of the mandrel file's bytes, the axis and the settings
-    dropped: list = field(default_factory=list)  # dropped CAD surface tags (STEP)
-    # Curvature (ticket 4)
-    vertex_normals: np.ndarray | None = None  # (n, 3) Fu et al. 2017 eq. 14
-    face_normals: np.ndarray | None = None  # (m, 3) unit, of the planar faces
-    k1: np.ndarray | None = None  # (m,) 1/mm, concave positive, k1 >= k2
-    k2: np.ndarray | None = None  # (m,)
-    d1: np.ndarray | None = None  # (m, 3) first principal direction, in the face
-    # Spine (ticket 3)
-    spine_stations: np.ndarray | None = None  # (s,) axial coordinate
-    spine_centroids: np.ndarray | None = None  # (s, 3)
-    spine_tangents: np.ndarray | None = None  # (s, 3)
-    face_tangents: np.ndarray | None = None  # (m, 3) spine tangent at the face
-    face_section: np.ndarray | None = None  # (m,) spine section index
-    # Build-up record (ticket 5)
-    thickness: np.ndarray | None = None  # (m,) mm
-    tow_count: np.ndarray | None = None  # (m,)
+    # Dropped by the visibility test, with face count and area (mm^2) of the mandrel
+    # mesh: STEP one entry per CAD surface ("surface": gmsh tag), STL one entry for
+    # all dropped faces; empty if nothing was dropped.
+    dropped: list
+    # Normals and curvature
+    vertex_normals: np.ndarray  # (n, 3) Fu et al. 2017 eq. 14
+    face_normals: np.ndarray  # (m, 3) unit, of the planar faces
+    k1: np.ndarray  # (m,) 1/mm, concave positive, k1 >= k2
+    k2: np.ndarray  # (m,)
+    d1: np.ndarray  # (m, 3) first principal direction, in the face
+    # Spine
+    spine_stations: np.ndarray  # (s,) axial coordinate
+    spine_centroids: np.ndarray  # (s, 3)
+    spine_tangents: np.ndarray  # (s, 3)
+    face_tangents: np.ndarray  # (m, 3) spine tangent at the face
+    face_section: np.ndarray  # (m,) spine section index
+    # Build-up record
+    thickness: np.ndarray  # (m,) mm
+    tow_count: np.ndarray  # (m,)
 
     def add_tow(self, polyline, width, thickness):
         """Record one tow of the given width and thickness (mm) laid along the
         polyline (p, 3): the faces whose centroid lies within width / 2 of it get
         +thickness and +1 tow. Returns the face mask of its band."""
-        m = len(self.faces)
-        before = np.zeros(m) if self.thickness is None else self.thickness
-        count = np.zeros(m, np.int64) if self.tow_count is None else self.tow_count
+        count = self.tow_count
         self.thickness, self.tow_count = buildup.add_tow(
-            before, count, self.vertices, self.faces, polyline, width, thickness
+            self.thickness, count, self.vertices, self.faces, polyline, width, thickness
         )
         return self.tow_count != count
 
@@ -80,8 +86,6 @@ class Surface:
         tow width); normals recomputed, curvatures updated analytically. Faces,
         spine, non-wind mask, surface edges and the record are unchanged. Call it
         on the bare surface, which keeps the record; the offset is not cumulative."""
-        m = len(self.faces)
-        thickness = np.zeros(m) if self.thickness is None else self.thickness
         vertices, vertex_normals, face_normals, k1, k2, d1 = buildup.offset_surface(
             self.vertices,
             self.faces,
@@ -89,7 +93,7 @@ class Surface:
             self.k1,
             self.k2,
             self.d1,
-            thickness,
+            self.thickness,
             width,
         )
         return replace(
@@ -100,8 +104,8 @@ class Surface:
             k1=k1,
             k2=k2,
             d1=d1,
-            thickness=thickness.copy(),
-            tow_count=None if self.tow_count is None else self.tow_count.copy(),
+            thickness=self.thickness.copy(),
+            tow_count=self.tow_count.copy(),
         )
 
     def save(self, path):
@@ -124,7 +128,13 @@ class Surface:
 
 
 def build_surface(
-    mandrel_file, axis, r_nonwind, mesh_size=5, fit_radius=None, station_spacing=5
+    mandrel_file,
+    axis,
+    r_nonwind,
+    mesh_size=5,
+    fit_radius=None,
+    station_spacing=5,
+    cache=None,
 ) -> Surface:
     """The winding surface of a mandrel (STEP or STL).
 
@@ -133,10 +143,12 @@ def build_surface(
     dropped, by area majority of their faces, and the dropped ones are listed.
     Normals, principal curvatures (quadric fit within the fit radius) and the
     spine are computed on the winding surface.
-    `axis` is (point, direction) or the folder of a calibration bundle (its
-    `calibration.json` gives `axis_point` and `axis_dir`). `r_nonwind` is the
-    radius of the non-wind cylinder around the axis (None: no non-wind area).
-    `fit_radius` defaults to max(tow width / 2, 2 * mesh size).
+    `axis` is (point, direction) or the path of a calibration bundle (its
+    `calibration.json` gives `axis_point` and `axis_dir`); there is no default.
+    `r_nonwind` is the radius of the non-wind cylinder around the axis (None: no
+    non-wind area). `fit_radius` defaults to max(tow width / 2, 2 * mesh size).
+    `cache` (the plan folder, or an .npz path): the surface is loaded from its
+    `surface.npz` when the stored input hash matches, else built and saved there.
     """
     mandrel_file = Path(mandrel_file)
     point, direction = _axis(axis)
@@ -149,6 +161,15 @@ def build_surface(
         "fit_radius": float(fit_radius),
         "station_spacing": float(station_spacing),
     }
+    input_hash = _input_hash(mandrel_file, point, direction, settings)
+    if cache is not None:
+        cache = Path(cache)
+        if cache.suffix != ".npz":
+            cache = cache / "surface.npz"
+        if cache.is_file():
+            cached = Surface.load(cache)
+            if cached.input_hash == input_hash:
+                return cached
     suffix = mandrel_file.suffix.lower()
     if suffix in STEP_SUFFIXES:
         vertices, faces, tags = _read_step(mandrel_file, mesh_size)
@@ -167,7 +188,7 @@ def build_surface(
     stations, centroids, tangents, face_tangents, face_section = spine(
         vertices, faces, point, direction, station_spacing
     )
-    return Surface(
+    surface = Surface(
         vertices=vertices,
         faces=faces,
         axis_point=point,
@@ -175,7 +196,7 @@ def build_surface(
         nonwind=nonwind,
         surface_edges=_surface_edges(vertices, faces, point, direction, r_nonwind),
         settings=settings,
-        input_hash=_input_hash(mandrel_file, point, direction, settings),
+        input_hash=input_hash,
         dropped=dropped,
         vertex_normals=vertex_normals,
         face_normals=face_normals,
@@ -190,10 +211,14 @@ def build_surface(
         thickness=np.zeros(len(faces)),
         tow_count=np.zeros(len(faces), dtype=np.int64),
     )
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        surface.save(cache)
+    return surface
 
 
 def _axis(axis):
-    """(point, unit direction) from (point, direction) or a calibration bundle."""
+    """(point, unit direction) from (point, direction) or a calibration bundle path."""
     if axis is None:
         raise ValueError(
             "no winding axis: give (point, direction) or a calibration bundle"
@@ -229,22 +254,16 @@ def _read_stl(file):
 def _read_step(file, mesh_size):
     """Vertices, outward faces and CAD surface tag per face of a STEP mandrel,
     meshed at the mesh size; vertices shared by neighbouring CAD surfaces merged."""
-    from digital_thread.step_import import step_to_mesh
+    from digital_thread.step_import import step_to_tagged_mesh
 
-    vertices, faces, normals, tags = step_to_mesh(
-        file, mesh_size=mesh_size, min_size=mesh_size, surface_tags=True
+    vertices, faces, normals, tags = step_to_tagged_mesh(
+        file, mesh_size=mesh_size, min_size=mesh_size
     )
     # gmsh does not orient the triangles; the CAD normals are outward.
-    flip = np.sum(_face_normals(vertices, faces) * normals[faces].sum(axis=1), 1) < 0
+    flip = np.sum(face_normals(vertices, faces) * normals[faces].sum(axis=1), 1) < 0
     faces[flip] = faces[flip][:, ::-1]
     vertices, inverse = np.unique(vertices, axis=0, return_inverse=True)
     return vertices, inverse.reshape(-1)[faces], tags
-
-
-def _face_normals(vertices, faces):
-    """Unnormalised face normals (twice the area), by the right-hand rule."""
-    tri = vertices[faces]
-    return np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
 
 
 def _cone_directions(n_rays, half_angle):
@@ -267,12 +286,8 @@ def _visible(vertices, faces, scene):
         o3d.core.Tensor(scene[0].astype(np.float32)),
         o3d.core.Tensor(scene[1].astype(np.uint32)),
     )
-    n = _face_normals(vertices, faces)
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
-    # Tangent frame: n x (the coordinate axis least aligned with n).
-    t1 = np.cross(n, np.eye(3)[np.argmin(np.abs(n), axis=1)])
-    t1 /= np.maximum(np.linalg.norm(t1, axis=1, keepdims=True), 1e-300)
-    t2 = np.cross(n, t1)
+    n = face_normals(vertices, faces)
+    t1, t2 = face_frames(n)
     origins = vertices[faces].mean(axis=1) + VISIBILITY_OFFSET * n
     escaped = np.zeros(len(faces), dtype=np.int64)
     for x, y, z in _cone_directions(VISIBILITY_RAYS, VISIBILITY_CONE):
@@ -282,18 +297,30 @@ def _visible(vertices, faces, scene):
 
 
 def _winding_faces(vertices, faces, tags, scene):
-    """Face mask of the winding surface and the dropped CAD surface tags.
+    """Face mask of the winding surface and what was dropped (see
+    `Surface.dropped`).
 
     STL (`tags` None): the visible faces. STEP: the faces of every CAD surface
     whose visible faces hold most of its area.
     """
     visible = _visible(vertices, faces, scene)
+    area = face_areas(vertices, faces)
     if tags is None:
-        return visible, []
-    area = np.linalg.norm(_face_normals(vertices, faces), axis=1)
+        if visible.all():
+            return visible, []
+        hidden = ~visible
+        return visible, [
+            {"faces": int(hidden.sum()), "area": float(area[hidden].sum())}
+        ]
     surfaces, index = np.unique(tags, return_inverse=True)
-    kept = 2 * np.bincount(index, area * visible) > np.bincount(index, area)
-    return kept[index], [int(t) for t in surfaces[~kept]]
+    total = np.bincount(index, area)
+    kept = 2 * np.bincount(index, area * visible) > total
+    count = np.bincount(index)
+    dropped = [
+        {"surface": int(surfaces[i]), "faces": int(count[i]), "area": float(total[i])}
+        for i in np.flatnonzero(~kept)
+    ]
+    return kept[index], dropped
 
 
 def _compact(vertices, faces):
@@ -316,7 +343,7 @@ def _split_long_edges(vertices, faces, mesh_size):
     vertices = np.asarray(vertices, dtype=float)
     faces = np.asarray(faces, dtype=np.int64)
     while True:
-        edges, inverse, _ = _edges(faces)
+        edges, inverse, _ = mesh_edges(faces)
         length = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
         parts = np.ceil(length / mesh_size).astype(np.int64)
         if parts.max() <= 1:
@@ -333,6 +360,12 @@ def _split_long_edges(vertices, faces, mesh_size):
 
 
 def _zip_faces(vertices, faces, inverse, inner, first, length):
+    """The faces after one splitting pass of `_split_long_edges`: faces with no
+    split edge unchanged, each other face replaced by the strip of triangles that
+    zips its two longer sides together from the apex (the corner opposite its
+    shortest side) towards that side, which is fanned last. `inverse` gives the
+    edge of each face corner, `inner` the number of new points on each edge,
+    `first` the index of its first new point, `length` its length."""
     hit = inner[inverse].any(axis=1)
     first, inner, length = first.tolist(), inner.tolist(), length.tolist()
     xyz = vertices.tolist()
@@ -372,18 +405,6 @@ def _zip_faces(vertices, faces, inverse, inner, first, length):
     return np.concatenate([faces[~hit], np.array(zipped, dtype=np.int64)])
 
 
-def _edges(faces):
-    """Unique edges (e, 2), the edge of each face corner (m, 3) and the face
-    count per edge. Edge i of a face runs from corner i to corner i + 1."""
-    pairs = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    n = int(faces.max()) + 1
-    keys, inverse, counts = np.unique(
-        pairs[:, 0] * n + pairs[:, 1], return_inverse=True, return_counts=True
-    )
-    edges = np.stack([keys // n, keys % n], axis=1)
-    return edges, inverse.reshape(-1, 3), counts
-
-
 def _distance_to_axis(points, point, direction):
     d = points - point
     return np.linalg.norm(d - np.outer(d @ direction, direction), axis=1)
@@ -399,7 +420,7 @@ def _nonwind(vertices, faces, point, direction, r_nonwind):
 
 def _surface_edges(vertices, faces, point, direction, r_nonwind):
     """Open boundary edges (one face) whose midpoint is outside the non-wind area."""
-    edges, _, counts = _edges(faces)
+    edges, _, counts = mesh_edges(faces)
     edges = edges[counts == 1]
     if r_nonwind is not None:
         mid = vertices[edges].mean(axis=1)
@@ -429,31 +450,46 @@ def _loops(edges):
     return connected_components(graph, directed=False)[0]
 
 
+def _dropped_line(surface: Surface) -> str:
+    """Summary line of what the visibility test dropped."""
+    faces = sum(d["faces"] for d in surface.dropped)
+    area = sum(d["area"] for d in surface.dropped)
+    size = f"{faces} faces, {area:.0f} mm²"
+    if Path(surface.settings["mandrel_file"]).suffix.lower() in STEP_SUFFIXES:
+        tags = ", ".join(str(d["surface"]) for d in surface.dropped)
+        return f"  dropped CAD surfaces: {len(surface.dropped)}" + (
+            f" ({tags}; {size})" if surface.dropped else ""
+        )
+    return f"  dropped faces: {faces}" + (f" ({area:.0f} mm²)" if faces else "")
+
+
 def summary(surface: Surface) -> str:
-    """On-screen text: faces, dropped CAD surfaces, surface edges, spine, non-wind."""
-    s = surface
-    settings = s.settings
+    """On-screen text: faces, dropped surfaces or faces, surface edges, spine,
+    non-wind."""
+    settings = surface.settings
     lines = [
         f"Surface of {settings['mandrel_file']} (planning mesh {settings['mesh_size']:g} mm)",
-        f"  {len(s.faces)} faces, {len(s.vertices)} vertices",
-        f"  dropped CAD surfaces: {len(s.dropped)}"
-        + (f" ({', '.join(map(str, s.dropped))})" if s.dropped else ""),
+        f"  {len(surface.faces)} faces, {len(surface.vertices)} vertices",
+        _dropped_line(surface),
     ]
-    edges = f"  surface edges: {_loops(s.surface_edges)} loops"
-    if len(s.surface_edges):
-        axial = (s.vertices[s.surface_edges.ravel()] - s.axis_point) @ s.axis_dir
-        edges += f" ({len(s.surface_edges)} edges, axial {axial.min():.1f} to {axial.max():.1f} mm)"
-    lines.append(edges)
-    if s.spine_stations is None:
-        lines.append("  spine: not computed")
-    else:
-        lines.append(
-            f"  spine: {len(s.spine_stations)} stations, axial "
-            f"{s.spine_stations.min():.1f} to {s.spine_stations.max():.1f} mm"
+    edges = surface.surface_edges
+    line = f"  surface edges: {_loops(edges)} loops"
+    if len(edges):
+        axial = (
+            surface.vertices[edges.ravel()] - surface.axis_point
+        ) @ surface.axis_dir
+        line += (
+            f" ({len(edges)} edges, axial {axial.min():.1f} to {axial.max():.1f} mm)"
         )
+    lines.append(line)
+    stations = surface.spine_stations
+    lines.append(
+        f"  spine: {len(stations)} stations, axial "
+        f"{stations.min():.1f} to {stations.max():.1f} mm"
+    )
     r = settings["r_nonwind"]
     lines.append(
-        f"  non-wind: {100 * s.nonwind.mean():.1f} % of faces"
+        f"  non-wind: {100 * surface.nonwind.mean():.1f} % of faces"
         + ("" if r is None else f" (r = {r:g} mm)")
     )
     return "\n".join(lines)

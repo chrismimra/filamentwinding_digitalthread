@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
 
-from digital_thread.planning import build_surface, summary
+from digital_thread.planning import Surface, build_surface, summary
 from digital_thread.planning.spine import spine
 
 DATA = Path(__file__).parents[1] / "demoData"
@@ -88,19 +88,37 @@ def test_banana_keeps_the_body_closed_and_whole():
     np.testing.assert_allclose(v.max(axis=0), [100, 700, 50], atol=1)
 
 
-def test_banana_two_runs_are_identical():
-    a = banana()
-    b = build_surface(BANANA, (a.axis_point, a.axis_dir), R_NONWIND, mesh_size=MESH)
+def _assert_identical(a, b):
     for name, value in vars(a).items():
         if isinstance(value, np.ndarray):
+            assert value.dtype == getattr(b, name).dtype, name
             assert np.array_equal(value, getattr(b, name)), name
         else:
             assert value == getattr(b, name), name
 
 
+def test_banana_two_runs_are_identical():
+    a = banana()
+    b = build_surface(BANANA, (a.axis_point, a.axis_dir), R_NONWIND, mesh_size=MESH)
+    _assert_identical(a, b)
+
+
+def test_banana_save_load_round_trip_is_identical(tmp_path):
+    s = banana()
+    s.save(tmp_path / "surface.npz")
+    _assert_identical(s, Surface.load(tmp_path / "surface.npz"))
+
+
 def test_summary_lists_the_dropped_cad_surfaces():
     s = banana()
-    assert f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]}, " in summary(s)
+    faces = sum(d["faces"] for d in s.dropped)
+    area = sum(d["area"] for d in s.dropped)
+    assert all(d["faces"] > 0 and d["area"] > 0 for d in s.dropped)
+    text = summary(s)
+    assert (
+        f"dropped CAD surfaces: {len(s.dropped)} ({s.dropped[0]['surface']}, " in text
+    )
+    assert f"; {faces} faces, {area:.0f} mm²)" in text
 
 
 def test_banana_spine_runs_through_the_body_and_the_shafts():

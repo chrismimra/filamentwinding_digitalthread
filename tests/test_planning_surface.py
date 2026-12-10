@@ -14,7 +14,8 @@ import pytest
 from scipy.spatial import cKDTree
 
 from digital_thread.planning import Surface, build_surface, summary
-from digital_thread.planning.curvature import gauss_bonnet
+from digital_thread.planning import surface as surface_module
+from digital_thread.planning.curvature import face_areas, gauss_bonnet
 from digital_thread.planning.spine import spine_curve
 
 MESH = 1.0  # mm, known-answer tests
@@ -137,6 +138,26 @@ def test_save_load_round_trip_is_identical(tmp_path):
             assert value == other, name
 
 
+def test_surface_file_is_rebuilt_only_when_the_inputs_change(tmp_path, monkeypatch):
+    m = ref.load("cylinder")
+    stl, axis = m.folder / "mesh.stl", (m.axis_point, m.axis_dir)
+    reads = []
+    read_stl = surface_module._read_stl
+    monkeypatch.setattr(
+        surface_module, "_read_stl", lambda file: reads.append(file) or read_stl(file)
+    )
+    built = build_surface(stl, axis, 20.0, mesh_size=20, cache=tmp_path)
+    assert (tmp_path / "surface.npz").is_file() and len(reads) == 1
+    again = build_surface(stl, axis, 20.0, mesh_size=20, cache=tmp_path)
+    assert len(reads) == 1  # loaded, not rebuilt
+    assert again.input_hash == built.input_hash
+    assert np.array_equal(again.vertices, built.vertices)
+    changed = build_surface(stl, axis, 25.0, mesh_size=20, cache=tmp_path)
+    assert len(reads) == 2  # a changed setting rebuilds
+    assert changed.input_hash != built.input_hash
+    assert Surface.load(tmp_path / "surface.npz").input_hash == changed.input_hash
+
+
 def test_input_hash_follows_the_inputs():
     m = ref.load("cylinder")
     stl, axis = m.folder / "mesh.stl", (m.axis_point, m.axis_dir)
@@ -166,6 +187,26 @@ def test_visibility_keeps_every_face_of_the_synthetic_mandrels(name):
 
     assert area(s.vertices, s.faces) == pytest.approx(area(v, f), rel=1e-9)
     assert s.dropped == []
+
+
+def test_stl_hidden_faces_are_dropped_and_listed(tmp_path):
+    # A closed box 100 x 100 x 100 mm about +Y with a 20 mm box hidden inside.
+    import open3d as o3d
+
+    outer = o3d.geometry.TriangleMesh.create_box(100, 100, 100)
+    outer.translate([-50, 0, -50])
+    inner = o3d.geometry.TriangleMesh.create_box(20, 20, 20)
+    inner.translate([-10, 40, -10])
+    mesh = outer + inner
+    mesh.compute_triangle_normals()
+    stl = tmp_path / "boxes.stl"
+    o3d.io.write_triangle_mesh(str(stl), mesh)
+    s = build_surface(stl, ([0, 0, 0], [0, 1, 0]), None, mesh_size=20)
+    (dropped,) = s.dropped
+    assert dropped["area"] == pytest.approx(6 * 20**2)
+    assert dropped["faces"] > 0
+    assert face_areas(s.vertices, s.faces).sum() == pytest.approx(6 * 100**2)
+    assert f"dropped faces: {dropped['faces']} (2400 mm²)" in summary(s)
 
 
 def _spine(s, axial):
@@ -221,7 +262,7 @@ def test_faces_lie_in_their_spine_section():
     assert set(s.face_section[y >= st[-1]]) == {len(st) - 2}
 
 
-# Normals and curvature (ticket 4)
+# Normals and curvature
 
 D1_SPLIT = 0.005  # 1/mm: k1 - k2 clearly non-zero, so d1 is defined (r 200 vs flat)
 K_CLEAR = 2e-5  # 1/mm^2: |k1 k2| clearly non-zero (radius about 220 mm)
@@ -328,7 +369,7 @@ def test_dimple_cap_is_concave_in_every_direction():
     assert (s.k2[cap] > 0).all()  # k1 >= k2 > 0
 
 
-# Build-up (ticket 5)
+# Build-up
 
 TOW_WIDTH, TOW_THICKNESS = 6.35, 0.1  # mm, material defaults
 BANDS = 10

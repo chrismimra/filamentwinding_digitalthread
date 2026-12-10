@@ -34,6 +34,28 @@ def face_normals(vertices, faces):
     return _unit(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]))
 
 
+def face_areas(vertices, faces):
+    """Area (m,) of each face: half the norm of the cross product of two sides."""
+    tri = vertices[faces]
+    return (
+        np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        / 2
+    )
+
+
+def mesh_edges(faces):
+    """Unique edges (e, 2) as (lower, higher) vertex index, the edge of each face
+    corner (m, 3) and the number of faces per edge (e,); edge i of a face runs
+    from corner i to corner i + 1. An edge with one face is an open edge."""
+    pairs = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    n = int(faces.max()) + 1
+    keys, inverse, counts = np.unique(
+        pairs[:, 0] * n + pairs[:, 1], return_inverse=True, return_counts=True
+    )
+    edges = np.stack([keys // n, keys % n], axis=1)
+    return edges, inverse.reshape(-1, 3), counts
+
+
 def vertex_normals(vertices, faces):
     """Fu et al. 2017 eq. 14: the vertex normal is the sum of the normals of the
     faces around the vertex weighted by their angles at the vertex, normalised
@@ -58,7 +80,7 @@ def face_frames(normals):
     return t1, np.cross(normals, t1)
 
 
-def _neighbours(tree, points, radius):
+def neighbours(tree, points, radius):
     """Indices (k, j) of the tree points within the radius of each point, padded
     with len(tree.data); j is the largest count."""
     j = int(tree.query_ball_point(points, radius, return_length=True).max())
@@ -66,7 +88,7 @@ def _neighbours(tree, points, radius):
     return index.reshape(len(points), -1)
 
 
-def _batches(function, n):
+def batches(function, n):
     """function(slice) over batches of CHUNK items, run in parallel threads (numpy
     releases the GIL), results concatenated."""
     with ThreadPoolExecutor() as pool:
@@ -84,8 +106,11 @@ def principal_curvatures(vertices, faces, vertex_normal, fit_radius):
 
     Shape operator of the quadric at the origin: W = I^-1 II with the first and
     second fundamental forms I = [[1 + d^2, d e], [d e, 1 + e^2]] and
-    II = [[2a, b], [b, 2c]] / sqrt(1 + d^2 + e^2); its eigenvalues are the principal
-    curvatures, positive where the surface bends towards the normal (concave).
+    II = [[2a, b], [b, 2c]] / sqrt(1 + d^2 + e^2) of the graph z = h(x, y) (do Carmo
+    1976, Differential Geometry of Curves and Surfaces, Sec. 3-3: the Weingarten
+    equations give dN = -I^-1 II in local coordinates); its eigenvalues are the
+    principal curvatures, positive where the surface bends towards the normal
+    (concave).
     """
     n = face_normals(vertices, faces)
     t1, t2 = face_frames(n)
@@ -97,7 +122,7 @@ def principal_curvatures(vertices, faces, vertex_normal, fit_radius):
 
     def fit(f):
         """Shape operator W (k, 2, 2) of the faces f (a slice)."""
-        index = _neighbours(tree, centroids[f], fit_radius)
+        index = neighbours(tree, centroids[f], fit_radius)
         # Local coordinates scaled by the fit radius (well conditioned).
         local = (padded[index] - centroids[f, None]) @ frame[f] / fit_radius
         x, y, z = local[..., 0], local[..., 1], local[..., 2]
@@ -114,7 +139,7 @@ def principal_curvatures(vertices, faces, vertex_normal, fit_radius):
         second /= np.sqrt(1 + d * d + e * e)[:, None, None]
         return np.linalg.solve(first, second)  # W = I^-1 II
 
-    W = _batches(fit, len(faces))
+    W = batches(fit, len(faces))
     mean = (W[:, 0, 0] + W[:, 1, 1]) / 2
     root = np.sqrt(np.maximum(mean**2 - np.linalg.det(W), 0.0))
     k1, k2 = mean + root, mean - root
@@ -147,27 +172,19 @@ def gauss_bonnet(vertices, faces, radius):
     angle = np.bincount(
         faces.ravel(), corner_angles(vertices, faces).ravel(), len(vertices)
     )
-    tri = vertices[faces]
-    area = (
-        np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
-        / 2
-    )
+    area = face_areas(vertices, faces)
     area = np.bincount(faces.ravel(), np.repeat(area / 3, 3), len(vertices))
     # Boundary vertices (on an edge with one face) have no deficit: left out.
-    edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    keys, count = np.unique(
-        edges[:, 0] * len(vertices) + edges[:, 1], return_counts=True
-    )
+    edges, _, count = mesh_edges(faces)
     interior = np.ones(len(vertices), dtype=bool)
-    interior[keys[count == 1] // len(vertices)] = False
-    interior[keys[count == 1] % len(vertices)] = False
+    interior[edges[count == 1].ravel()] = False
     deficit = np.append(np.where(interior, 2 * np.pi - angle, 0.0), 0.0)
     area = np.append(np.where(interior, area, 0.0), 0.0)
     tree = cKDTree(vertices)
 
     def disc(v):
-        index = _neighbours(tree, vertices[v], radius)
+        index = neighbours(tree, vertices[v], radius)
         with np.errstate(invalid="ignore", divide="ignore"):
             return deficit[index].sum(axis=1) / area[index].sum(axis=1)
 
-    return _batches(disc, len(vertices))
+    return batches(disc, len(vertices))

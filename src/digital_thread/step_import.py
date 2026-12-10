@@ -11,19 +11,20 @@ import gmsh
 import numpy as np
 
 
-def step_to_mesh(
-    step_file,
-    keep=lambda name, bbox: True,
-    mesh_size=4.0,
-    min_size=1.5,
-    surface_tags=False,
-):
+def step_to_mesh(step_file, keep=lambda name, bbox: True, mesh_size=4.0, min_size=1.5):
     """(vertices, faces, normals) of the outer surface of the kept volumes.
 
     `keep(name, bbox)` selects volumes (bbox = xmin, ymin, zmin, xmax, ymax, zmax).
-    `mesh_size` and `min_size` bound the element size (mm). With `surface_tags`,
-    a fourth array gives the CAD surface (gmsh tag) of each face.
+    `mesh_size` and `min_size` bound the element size (mm).
     """
+    return step_to_tagged_mesh(step_file, keep, mesh_size, min_size)[:3]
+
+
+def step_to_tagged_mesh(
+    step_file, keep=lambda name, bbox: True, mesh_size=4.0, min_size=1.5
+):
+    """As `step_to_mesh`, plus a fourth array: the CAD surface (gmsh tag) of each
+    face, (vertices, faces, normals, tags)."""
     gmsh.initialize(interruptible=False)  # no Ctrl+C handler: runs in worker threads
     gmsh.option.setNumber("General.Terminal", 0)
     try:
@@ -76,5 +77,9 @@ def step_to_mesh(
             offset += len(node_tags)
     finally:
         gmsh.finalize()
-    mesh = np.vstack(vertices), np.vstack(faces).astype(np.int64), np.vstack(normals)
-    return (*mesh, np.concatenate(tags)) if surface_tags else mesh
+    return (
+        np.vstack(vertices),
+        np.vstack(faces).astype(np.int64),
+        np.vstack(normals),
+        np.concatenate(tags),
+    )
