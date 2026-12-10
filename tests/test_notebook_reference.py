@@ -222,15 +222,38 @@ def test_windability_matches_notebook():
     vertices, faces = ref.load("torus").mesh()
     rng = np.random.default_rng(11)
     m = len(faces)
-    # Curvatures around the flatness tolerance, so that every class occurs.
+    # Curvatures around the flatness tolerance, so that every class occurs; random
+    # principal directions and spine tangents (not in the face plane).
     k = np.sort(rng.normal(0, 0.001, (m, 2)), axis=1)[:, ::-1]
+    normals = rng.normal(size=(m, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    d1 = np.cross(normals, rng.normal(size=(m, 3)))
+    d1 /= np.linalg.norm(d1, axis=1, keepdims=True)
+    tangents = rng.normal(size=(m, 3))
     nonwind = rng.random(m) < 0.1
+    section = rng.integers(0, 40, m)
     edges, _, counts = curvature.mesh_edges(faces)
     open_edges = edges[counts == 1]  # the torus's two open ends (7.7 mm facets)
     for edge_list in (open_edges, open_edges[:0]):
-        args = (vertices, faces, k[:, 0], k[:, 1], nonwind, edge_list, 0.0005, 5.0)
+        args = (vertices, faces, k[:, 0], k[:, 1], d1, normals, tangents, nonwind)
+        args += (edge_list, 0.0005, 5.0)
         ours = analysis.windability(*args)
-        np.testing.assert_array_equal(ours, nb["windability"](*args))
-        assert set(np.unique(ours)) == {0, 1, 2, 3}
+        theirs = nb["windability"](*args)
+        for a, b in zip(ours, theirs, strict=True):
+            np.testing.assert_array_equal(a, b)
+        classes, centre, half = ours
+        assert set(np.unique(classes)) == {0, 1, 2, 3}
+        restricted = classes == analysis.RESTRICTED
+        assert (half[restricted] > 0).all() and (half[restricted] < 90).all()
+        # Few faces per section, so that some sections admit alpha and some none.
+        few = rng.random(m) < 0.002
+        sets = (np.where(few, classes, analysis.NONWIND), centre, half, section, 41)
+        ours = analysis.section_alpha(*sets)
+        theirs = nb["section_alpha"](*sets)
+        np.testing.assert_array_equal(ours[1], theirs[1])
+        for a, b in zip(ours[0], theirs[0], strict=True):
+            assert (a is None and b is None) or np.array_equal(a, b)
+        assert ours[0][40] is None
+        assert np.isnan(ours[1][:40]).any() and (~np.isnan(ours[1][:40])).any()
     assert analysis.near_edges(vertices, faces, open_edges, 5.0).any()  # STL facets
     assert analysis.CLASSES == nb["CLASSES"]
