@@ -19,22 +19,7 @@ from digital_thread.planning.curvature import face_areas, gauss_bonnet
 from digital_thread.planning.spine import spine_curve
 
 MESH = 1.0  # mm, known-answer tests
-R_NONWIND = 20.0  # mm: covers the vessel's polar openings (radius 15)
-SURFACES = {}
-
-
-def surface(name, r_nonwind=R_NONWIND, mesh_size=MESH):
-    """The surface of a synthetic mandrel, built once per test session."""
-    key = (name, r_nonwind, mesh_size)
-    if key not in SURFACES:
-        m = ref.load(name)
-        SURFACES[key] = build_surface(
-            m.folder / "mesh.stl",
-            (m.axis_point, m.axis_dir),
-            r_nonwind,
-            mesh_size=mesh_size,
-        )
-    return SURFACES[key]
+surface = ref.surface  # built once per test session, shared with the P2 tests
 
 
 def _rho(points):

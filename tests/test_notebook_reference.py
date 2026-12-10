@@ -21,7 +21,7 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
-from digital_thread.planning import buildup, curvature, spine
+from digital_thread.planning import analysis, buildup, curvature, spine
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
 PLANNING = NOTEBOOK.with_name("02_PathPlanningNotebook.ipynb")
@@ -215,3 +215,22 @@ def test_build_up_matches_notebook():
     for a, b in zip(offset, nb["offset_surface"](*args), strict=True):
         np.testing.assert_array_equal(a, b)
     assert (offset[3][flip] < 0).all()  # swapped: k1 is the torus's k2 now
+
+
+def test_windability_matches_notebook():
+    nb = notebook_cell("# Windability", PLANNING)
+    vertices, faces = ref.load("torus").mesh()
+    rng = np.random.default_rng(11)
+    m = len(faces)
+    # Curvatures around the flatness tolerance, so that every class occurs.
+    k = np.sort(rng.normal(0, 0.001, (m, 2)), axis=1)[:, ::-1]
+    nonwind = rng.random(m) < 0.1
+    edges, _, counts = curvature.mesh_edges(faces)
+    open_edges = edges[counts == 1]  # the torus's two open ends (7.7 mm facets)
+    for edge_list in (open_edges, open_edges[:0]):
+        args = (vertices, faces, k[:, 0], k[:, 1], nonwind, edge_list, 0.0005, 5.0)
+        ours = analysis.windability(*args)
+        np.testing.assert_array_equal(ours, nb["windability"](*args))
+        assert set(np.unique(ours)) == {0, 1, 2, 3}
+    assert analysis.near_edges(vertices, faces, open_edges, 5.0).any()  # STL facets
+    assert analysis.CLASSES == nb["CLASSES"]

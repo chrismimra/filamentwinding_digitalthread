@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from digital_thread.planning import build_surface
+
 DATA = Path(__file__).parents[1] / "demoData" / "synthetic" / "mandrels"
 Y = np.array([0.0, 1.0, 0.0])
 
@@ -23,6 +25,25 @@ def load(name):
     """The synthetic mandrel `name` (cylinder, elliptic, vessel, torus, dimple)."""
     truth = json.loads((DATA / name / "truth.json").read_text())
     return SHAPES[truth["shape"]](truth, DATA / name)
+
+
+SURFACES = {}
+
+
+def surface(name, r_nonwind=20.0, mesh_size=1.0):
+    """The planning surface of `name` (build_surface from its STL), built once per
+    test session and shared by the planning tests. The default non-wind radius
+    (20 mm) covers the vessel's polar openings (radius 15)."""
+    key = (name, r_nonwind, mesh_size)
+    if key not in SURFACES:
+        m = load(name)
+        SURFACES[key] = build_surface(
+            m.folder / "mesh.stl",
+            (m.axis_point, m.axis_dir),
+            r_nonwind,
+            mesh_size=mesh_size,
+        )
+    return SURFACES[key]
 
 
 def _unit(v):
