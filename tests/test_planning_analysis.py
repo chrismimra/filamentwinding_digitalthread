@@ -169,3 +169,63 @@ def test_a_section_without_an_admissible_alpha_shows_none_and_is_listed():
     assert f"{lo:.1f} to {hi:.1f} mm: α none, minimum non-bridging α none" in text
     assert f"sections without an admissible α: {lo:.1f} to {hi:.1f} mm" in text
     assert "all α, minimum non-bridging α 0°" in text  # the plain cylinder
+
+
+# Concave regions (P2 Specs, Concave regions, Per region, Recommendation rules).
+
+
+@pytest.mark.parametrize("name", ["cylinder", "elliptic", "vessel"])
+def test_cylinders_and_vessel_have_no_concave_region(name):
+    analysis = analyse(ref.surface(name))
+    assert analysis.regions == []
+    assert "bend regions shallower than 0.5 mm): none" in summary(analysis)
+
+
+# The depth is measured below the convex hull of the cross-section perpendicular to
+# the winding axis (P2 Specs, Per region). In the plane through the dimple centre the
+# hull bridges the dimple with the chord between the two rim points, which lies
+# R (1 - cos beta) inside the cylinder, so the depth is 5 mm minus that: 3.654 mm.
+# The ticket's 5 mm is the depth below the cylinder (truth.json), which only a hull
+# along the axis gives (author to decide).
+def test_dimple_is_one_region_recommended_for_a_fill_with_its_depth():
+    s = ref.surface("dimple")
+    m = ref.load("dimple")
+    distance = np.hypot(m.c[0], m.c[2])
+    cos_beta = (m.r**2 + distance**2 - m.rs**2) / (2 * m.r * distance)
+    hull_depth = m.r * cos_beta - (distance - m.rs)
+    assert hull_depth == pytest.approx(3.654, abs=1e-3)
+    analysis = analyse(s)
+    assert len(analysis.regions) == 1
+    region = analysis.regions[0]
+    assert region.number == 1 and not region.bend
+    assert region.depth == pytest.approx(hull_depth, abs=0.05)
+    cap = m._on_cap(s.vertices[s.faces].mean(axis=1))[0]
+    assert np.isin(np.flatnonzero(cap), region.faces).mean() > 0.99
+    fill = f"fill to the convex hull (depth {region.depth:.2f} mm, area "
+    assert region.text.startswith(fill)
+    assert region.text.endswith(" or declare a non-wind area")
+    assert region.blocked.tolist() == [[-90.0, 90.0]]
+    assert m.c[1] - m.rs <= region.stations[0] < region.stations[1] <= m.c[1] + m.rs
+    # The dimple faces +Z: body angle -90 deg (counter-clockwise about +Y from X).
+    assert region.angles[0] < -90 < region.angles[1]
+    assert f"1: stations {region.stations[0]:.1f} to " in summary(analysis)
+    assert fill in summary(analysis)
+
+
+def test_torus_is_one_bend_region_on_the_inner_side_wound_only_within_its_angles():
+    s, m, _, v = _torus()
+    analysis = analyse(s)
+    assert len(analysis.regions) == 1
+    region = analysis.regions[0]
+    assert region.bend and region.depth < 0.5
+    assert (v[region.faces] > np.pi / 2).all()  # the inner side
+    # Analytic at the inner equator (v = pi, spine tangent along d1): the directions
+    # within theta0 of the spine tangent bridge (normal curvature above tol).
+    k1, k2 = 1 / (m.R - m.r), -1 / m.r
+    theta0 = np.degrees(np.arctan(np.sqrt((k1 - TOL) / (TOL - k2))))
+    assert region.blocked.shape == (1, 2)
+    np.testing.assert_allclose(region.blocked[0], [-theta0, theta0], atol=1.0)
+    assert region.text == (
+        "wind only with α in [-90, -17] ∪ [17, 90] or declare a non-wind area"
+    )
+    assert "1: bend region, stations " in summary(analysis)

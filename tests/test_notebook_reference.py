@@ -257,3 +257,48 @@ def test_windability_matches_notebook():
         assert np.isnan(ours[1][:40]).any() and (~np.isnan(ours[1][:40])).any()
     assert analysis.near_edges(vertices, faces, open_edges, 5.0).any()  # STL facets
     assert analysis.CLASSES == nb["CLASSES"]
+
+
+def test_concave_regions_match_notebook():
+    namespace = notebook_cell("# Spine", PLANNING)
+    namespace.update(notebook_cell("# Windability", PLANNING))
+    nb = notebook_cell("# Concave regions", PLANNING, namespace)
+    vertices, faces = ref.load("torus").mesh()
+    rng = np.random.default_rng(13)
+    m = len(faces)
+    # A tilted axis; three regions of random faces and one that no plane cuts.
+    point, direction = np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03])
+    region = np.where(rng.random(m) < 0.3, rng.integers(0, 3, m), -1)
+    planes = np.linspace(20.0, 380.0, 37)
+    args = (vertices, faces, region, 4, point, direction, planes)
+    ours, theirs = analysis.region_depth(*args), nb["region_depth"](*args)
+    np.testing.assert_array_equal(ours, theirs)
+    assert (ours[:3] > 0).all() and np.isnan(ours[3])
+    for a, b in zip(
+        analysis.section_points(vertices, faces, point, direction, 200.0),
+        nb["section_points"](vertices, faces, point, direction, 200.0),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(a, b)
+    # Admissible sets of a few faces: all, a saddle range, none (unwindable).
+    for half in ([90.0, 90.0], [40.0, 60.0], [40.0, np.nan], [10.0, 10.0]):
+        centre, half = np.array([0.0, 80.0]), np.array(half)
+        np.testing.assert_array_equal(
+            analysis.blocked_alpha(centre, half), nb["blocked_alpha"](centre, half)
+        )
+        for depth in (0.1, 0.5, 3.0, np.nan):
+            assert analysis.recommendation(centre, half, depth, 0.5) == nb[
+                "recommendation"
+            ](centre, half, depth, 0.5)
+    assert analysis.recommendation(np.zeros(1), np.full(1, 30.0), 0.2, 0.5) == (
+        "wind",
+        "non-wind",
+    )
+    assert analysis.recommendation(np.zeros(1), np.full(1, np.nan), 2.0, 0.5) == (
+        "fill",
+        "non-wind",
+    )
+    assert analysis.recommendation(np.zeros(1), np.full(1, 30.0), 2.0, 0.5) == (
+        "wind",
+        "fill",
+    )

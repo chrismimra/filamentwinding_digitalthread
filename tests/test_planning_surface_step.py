@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
 
-from digital_thread.planning import Surface, build_surface, summary
+from digital_thread.planning import CLASSES, Surface, analyse, build_surface, summary
 from digital_thread.planning.spine import spine
 
 DATA = Path(__file__).parents[1] / "demoData"
@@ -152,6 +152,47 @@ def test_banana_spine_ignores_the_shaft_tube_hidden_in_the_body():
     without = spine(s.vertices, s.faces[~hidden], s.axis_point, s.axis_dir, 5.0)
     np.testing.assert_array_equal(without[0], s.spine_stations)
     np.testing.assert_allclose(without[1], s.spine_centroids, atol=1e-9)
+
+
+# Mandrel analysis (P2) of the banana: no known answer, invariants only.
+
+
+def test_banana_analysis_gives_every_face_one_class_and_regions_of_concave_faces():
+    s = banana()
+    analysis = analyse(s)
+    assert analysis.face_class.shape == (len(s.faces),)
+    assert set(np.unique(analysis.face_class)) <= set(range(len(CLASSES)))
+    assert analysis.regions
+    for number, region in enumerate(analysis.regions, start=1):
+        assert region.number == number
+        names = np.asarray(CLASSES)[analysis.face_class[region.faces]]
+        assert np.isin(names, ["restricted", "unwindable"]).all()
+        assert region.area >= 40.0
+    text = summary(analysis)
+    assert all(f"    {r.number}: " in text for r in analysis.regions)
+
+
+def test_banana_analysis_two_runs_are_identical():
+    s = banana()
+    a, b = analyse(s), analyse(s)
+    for name, value in vars(a).items():
+        if name in ("section_alpha", "regions"):
+            continue
+        if isinstance(value, np.ndarray):
+            assert np.array_equal(value, getattr(b, name), equal_nan=True), name
+        else:
+            assert value == getattr(b, name), name
+    for x, y in zip(a.section_alpha, b.section_alpha, strict=True):
+        assert (x is None and y is None) or np.array_equal(x, y)
+    assert len(a.regions) == len(b.regions)
+    for x, y in zip(a.regions, b.regions, strict=True):
+        for name, value in vars(x).items():
+            other = getattr(y, name)
+            if isinstance(value, np.ndarray):
+                assert np.array_equal(value, other), name
+            else:
+                assert repr(value) == repr(other), name  # NaN depth too
+    assert summary(a) == summary(b)
 
 
 # WindingDummie: one solid about +Z; barrel R125 z 0..185, dome 185..300, bore R70
