@@ -1,0 +1,304 @@
+"""Winding surface (notebook 02, P1): mandrel file, winding axis, non-wind radius
+-> the planning mesh with everything later slices rely on.
+
+Package only (not in the notebook): remeshing, non-wind mask, surface edges, file
+I/O and the summary. Spine, curvature and build-up are copies of notebook cells
+and fill the optional fields of `Surface` (None until computed).
+
+Frame and units as in notebook 01: the STEP frame of the mandrel, mm.
+"""
+
+import hashlib
+import json
+from dataclasses import dataclass, field, fields
+from math import dist
+from pathlib import Path
+
+import numpy as np
+
+TOW_WIDTH = 6.35  # mm, material default; sets the default fit radius
+STEP_SUFFIXES = {".step", ".stp"}
+
+
+@dataclass
+class Surface:
+    """The winding surface. Arrays per vertex (n, ...) or per face (m, ...).
+
+    Optional fields are None until the slice that computes them exists; `save`
+    and `load` handle every field generically (arrays in the NPZ, the rest as
+    JSON), so a new field needs only its declaration here.
+    """
+
+    vertices: np.ndarray  # (n, 3) mm, planning mesh
+    faces: np.ndarray  # (m, 3) vertex indices, outward winding
+    axis_point: np.ndarray  # (3,) winding axis
+    axis_dir: np.ndarray  # (3,) unit; the mandrel turns counter-clockwise about it
+    nonwind: np.ndarray  # (m,) bool: face centroid within r_nonwind of the axis
+    surface_edges: np.ndarray  # (k, 2) vertex indices of open edges outside it
+    settings: dict  # mandrel_file, r_nonwind, mesh_size, fit_radius, station_spacing
+    input_hash: str  # of the mandrel file's bytes, the axis and the settings
+    dropped: list = field(default_factory=list)  # dropped CAD surfaces (STEP)
+    # Curvature (ticket 4)
+    vertex_normals: np.ndarray | None = None  # (n, 3)
+    face_normals: np.ndarray | None = None  # (m, 3)
+    k1: np.ndarray | None = None  # (m,) concave positive, k1 >= k2
+    k2: np.ndarray | None = None  # (m,)
+    d1: np.ndarray | None = None  # (m, 3) first principal direction
+    # Spine (ticket 3)
+    spine_stations: np.ndarray | None = None  # (s,) axial coordinate
+    spine_centroids: np.ndarray | None = None  # (s, 3)
+    spine_tangents: np.ndarray | None = None  # (s, 3)
+    face_section: np.ndarray | None = None  # (m,) spine section index
+    # Build-up record (ticket 5)
+    thickness: np.ndarray | None = None  # (m,) mm
+    tow_count: np.ndarray | None = None  # (m,)
+
+    def save(self, path):
+        """Write the surface as one NPZ file (`surface.npz` in the plan folder)."""
+        arrays, meta = {}, {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, np.ndarray):
+                arrays[f.name] = value
+            else:
+                meta[f.name] = value
+        np.savez_compressed(path, meta=np.array(json.dumps(meta)), **arrays)
+
+    @classmethod
+    def load(cls, path) -> "Surface":
+        with np.load(path) as data:
+            values = {k: data[k] for k in data.files if k != "meta"}
+            values.update(json.loads(str(data["meta"])))
+        return cls(**values)
+
+
+def build_surface(
+    mandrel_file, axis, r_nonwind, mesh_size=5, fit_radius=None, station_spacing=5
+) -> Surface:
+    """The winding surface of a mandrel (STL; STEP follows in P1 ticket 2).
+
+    `axis` is (point, direction) or the folder of a calibration bundle (its
+    `calibration.json` gives `axis_point` and `axis_dir`). `r_nonwind` is the
+    radius of the non-wind cylinder around the axis (None: no non-wind area).
+    `fit_radius` defaults to max(tow width / 2, 2 * mesh size).
+    """
+    mandrel_file = Path(mandrel_file)
+    point, direction = _axis(axis)
+    if fit_radius is None:
+        fit_radius = max(TOW_WIDTH / 2, 2 * mesh_size)
+    settings = {
+        "mandrel_file": mandrel_file.name,
+        "r_nonwind": None if r_nonwind is None else float(r_nonwind),
+        "mesh_size": float(mesh_size),
+        "fit_radius": float(fit_radius),
+        "station_spacing": float(station_spacing),
+    }
+    suffix = mandrel_file.suffix.lower()
+    if suffix in STEP_SUFFIXES:
+        raise NotImplementedError("STEP mandrels come with P1 ticket 2; give an STL")
+    if suffix != ".stl":
+        raise ValueError(f"mandrel must be STEP or STL, not {mandrel_file.name}")
+    vertices, faces = _read_stl(mandrel_file)
+    vertices, faces = _split_long_edges(vertices, faces, mesh_size)
+
+    nonwind = _nonwind(vertices, faces, point, direction, r_nonwind)
+    return Surface(
+        vertices=vertices,
+        faces=faces,
+        axis_point=point,
+        axis_dir=direction,
+        nonwind=nonwind,
+        surface_edges=_surface_edges(vertices, faces, point, direction, r_nonwind),
+        settings=settings,
+        input_hash=_input_hash(mandrel_file, point, direction, settings),
+    )
+
+
+def _axis(axis):
+    """(point, unit direction) from (point, direction) or a calibration bundle."""
+    if axis is None:
+        raise ValueError(
+            "no winding axis: give (point, direction) or a calibration bundle"
+        )
+    if isinstance(axis, (str, Path)):
+        bundle = Path(axis)
+        file = bundle if bundle.suffix == ".json" else bundle / "calibration.json"
+        if not file.is_file():
+            raise FileNotFoundError(
+                f"no calibration bundle (calibration.json) at {axis}"
+            )
+        meta = json.loads(file.read_text(encoding="utf-8"))
+        point, direction = meta["axis_point"], meta["axis_dir"]
+    else:
+        point, direction = axis
+    point = np.asarray(point, dtype=float).reshape(3)
+    direction = np.asarray(direction, dtype=float).reshape(3)
+    return point, direction / np.linalg.norm(direction)
+
+
+def _read_stl(file):
+    """Vertices and faces of an STL, duplicate vertices merged."""
+    import open3d as o3d
+
+    mesh = o3d.io.read_triangle_mesh(str(file))
+    mesh.remove_duplicated_vertices()
+    faces = np.asarray(mesh.triangles, dtype=np.int64)
+    if len(faces) == 0:
+        raise ValueError(f"no triangles in {file}")
+    return np.asarray(mesh.vertices, dtype=float), faces
+
+
+def _split_long_edges(vertices, faces, mesh_size):
+    """Split edges longer than `mesh_size` until none is; vertices never move.
+
+    Each pass divides every edge longer than the mesh size into equal parts no
+    longer than it (the same points for both faces of an edge, so the mesh stays
+    conforming) and re-triangulates each face by zipping its two longer sides
+    together; the inner edges that are still too long are split in the next
+    pass. New points lie on the input facets, so the facets stay the geometry.
+    Zipping rather than bisecting keeps the long slivers of CAD exports from
+    fanning out into many tiny faces.
+    """
+    vertices = np.asarray(vertices, dtype=float)
+    faces = np.asarray(faces, dtype=np.int64)
+    while True:
+        edges, inverse, _ = _edges(faces)
+        length = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
+        parts = np.ceil(length / mesh_size).astype(np.int64)
+        if parts.max() <= 1:
+            return vertices, faces
+        # Inner points of edge e, from its lower to its higher vertex: first[e], ...
+        inner = np.maximum(parts - 1, 0)
+        first = len(vertices) + np.cumsum(inner) - inner
+        split = inner > 0
+        t = np.concatenate([np.arange(1, k) / k for k in parts[split]])
+        e = np.repeat(np.flatnonzero(split), inner[split])
+        a, b = vertices[edges[e, 0]], vertices[edges[e, 1]]
+        vertices = np.vstack([vertices, a + t[:, None] * (b - a)])
+        faces = _zip_faces(vertices, faces, inverse, inner, first, length)
+
+
+def _zip_faces(vertices, faces, inverse, inner, first, length):
+    hit = inner[inverse].any(axis=1)
+    first, inner, length = first.tolist(), inner.tolist(), length.tolist()
+    xyz = vertices.tolist()
+    zipped = []
+
+    def chain(f, i, j, e):
+        """Points from corner i to corner j of face f along its edge e."""
+        pts = list(range(first[e], first[e] + inner[e]))
+        if f[i] > f[j]:  # edge points run from the lower vertex
+            pts.reverse()
+        return [f[i], *pts, f[j]]
+
+    for f, corner_edges in zip(faces[hit].tolist(), inverse[hit].tolist()):
+        # Base: the shortest edge (k -> k + 1); apex: the opposite corner.
+        k = min(range(3), key=lambda i: length[corner_edges[i]])
+        a, b, c = k, (k + 1) % 3, (k + 2) % 3
+        left = chain(f, c, a, corner_edges[c])  # apex -> a
+        right = chain(f, c, b, corner_edges[b])  # apex -> b
+        base = chain(f, a, b, corner_edges[a])
+        tri = [(left[0], left[1], right[1])]  # at the apex
+        i = j = 1
+        while i < len(left) - 1 or j < len(right) - 1:
+            if j == len(right) - 1 or (
+                i < len(left) - 1
+                and dist(xyz[left[i + 1]], xyz[right[j]])
+                <= dist(xyz[left[i]], xyz[right[j + 1]])
+            ):
+                tri.append((left[i], left[i + 1], right[j]))
+                i += 1
+            else:
+                tri.append((left[i], right[j + 1], right[j]))
+                j += 1
+        if len(base) > 2:  # fan the last triangle's far corner over the base
+            x = next(v for v in tri.pop() if v not in (base[0], base[-1]))
+            tri += [(base[n], base[n + 1], x) for n in range(len(base) - 1)]
+        zipped += tri
+    return np.concatenate([faces[~hit], np.array(zipped, dtype=np.int64)])
+
+
+def _edges(faces):
+    """Unique edges (e, 2), the edge of each face corner (m, 3) and the face
+    count per edge. Edge i of a face runs from corner i to corner i + 1."""
+    pairs = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    n = int(faces.max()) + 1
+    keys, inverse, counts = np.unique(
+        pairs[:, 0] * n + pairs[:, 1], return_inverse=True, return_counts=True
+    )
+    edges = np.stack([keys // n, keys % n], axis=1)
+    return edges, inverse.reshape(-1, 3), counts
+
+
+def _distance_to_axis(points, point, direction):
+    d = points - point
+    return np.linalg.norm(d - np.outer(d @ direction, direction), axis=1)
+
+
+def _nonwind(vertices, faces, point, direction, r_nonwind):
+    """Face mask: centroid within r_nonwind of the winding axis."""
+    if r_nonwind is None:
+        return np.zeros(len(faces), dtype=bool)
+    centroids = vertices[faces].mean(axis=1)
+    return _distance_to_axis(centroids, point, direction) < r_nonwind
+
+
+def _surface_edges(vertices, faces, point, direction, r_nonwind):
+    """Open boundary edges (one face) whose midpoint is outside the non-wind area."""
+    edges, _, counts = _edges(faces)
+    edges = edges[counts == 1]
+    if r_nonwind is not None:
+        mid = vertices[edges].mean(axis=1)
+        edges = edges[_distance_to_axis(mid, point, direction) >= r_nonwind]
+    return edges
+
+
+def _input_hash(mandrel_file, point, direction, settings):
+    h = hashlib.sha256(Path(mandrel_file).read_bytes())
+    inputs = {"axis": [point.tolist(), direction.tolist()], **settings}
+    h.update(json.dumps(inputs, sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def _loops(edges):
+    """Number of connected loops formed by a set of edges."""
+    if len(edges) == 0:
+        return 0
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    nodes, idx = np.unique(edges, return_inverse=True)
+    idx = idx.reshape(-1, 2)
+    graph = coo_matrix(
+        (np.ones(len(idx)), (idx[:, 0], idx[:, 1])), shape=(len(nodes), len(nodes))
+    )
+    return connected_components(graph, directed=False)[0]
+
+
+def summary(surface: Surface) -> str:
+    """On-screen text: faces, dropped CAD surfaces, surface edges, spine, non-wind."""
+    s = surface
+    settings = s.settings
+    lines = [
+        f"Surface of {settings['mandrel_file']} (planning mesh {settings['mesh_size']:g} mm)",
+        f"  {len(s.faces)} faces, {len(s.vertices)} vertices",
+        "  dropped CAD surfaces: " + (", ".join(map(str, s.dropped)) or "none"),
+    ]
+    edges = f"  surface edges: {_loops(s.surface_edges)} loops"
+    if len(s.surface_edges):
+        axial = (s.vertices[s.surface_edges.ravel()] - s.axis_point) @ s.axis_dir
+        edges += f" ({len(s.surface_edges)} edges, axial {axial.min():.1f} to {axial.max():.1f} mm)"
+    lines.append(edges)
+    if s.spine_stations is None:
+        lines.append("  spine: not computed")
+    else:
+        lines.append(
+            f"  spine: {len(s.spine_stations)} stations, axial "
+            f"{s.spine_stations.min():.1f} to {s.spine_stations.max():.1f} mm"
+        )
+    r = settings["r_nonwind"]
+    lines.append(
+        f"  non-wind: {100 * s.nonwind.mean():.1f} % of faces"
+        + ("" if r is None else f" (r = {r:g} mm)")
+    )
+    return "\n".join(lines)
