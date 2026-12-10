@@ -10,12 +10,13 @@ Frame and units as in notebook 01: the STEP frame of the mandrel, mm.
 
 import hashlib
 import json
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from math import dist
 from pathlib import Path
 
 import numpy as np
 
+from digital_thread.planning import buildup
 from digital_thread.planning.curvature import curvature
 from digital_thread.planning.spine import spine
 
@@ -60,6 +61,48 @@ class Surface:
     # Build-up record (ticket 5)
     thickness: np.ndarray | None = None  # (m,) mm
     tow_count: np.ndarray | None = None  # (m,)
+
+    def add_tow(self, polyline, width, thickness):
+        """Record one tow of the given width and thickness (mm) laid along the
+        polyline (p, 3): the faces whose centroid lies within width / 2 of it get
+        +thickness and +1 tow. Returns the face mask of its band."""
+        m = len(self.faces)
+        before = np.zeros(m) if self.thickness is None else self.thickness
+        count = np.zeros(m, np.int64) if self.tow_count is None else self.tow_count
+        self.thickness, self.tow_count = buildup.add_tow(
+            before, count, self.vertices, self.faces, polyline, width, thickness
+        )
+        return self.tow_count != count
+
+    def offset_surface(self, width=TOW_WIDTH) -> "Surface":
+        """A new Surface for the next tow: this (bare) surface offset along its
+        vertex normals by the recorded thickness, smoothed over `width` (about one
+        tow width); normals recomputed, curvatures updated analytically. Faces,
+        spine, non-wind mask, surface edges and the record are unchanged. Call it
+        on the bare surface, which keeps the record; the offset is not cumulative."""
+        m = len(self.faces)
+        thickness = np.zeros(m) if self.thickness is None else self.thickness
+        vertices, vertex_normals, face_normals, k1, k2, d1 = buildup.offset_surface(
+            self.vertices,
+            self.faces,
+            self.vertex_normals,
+            self.k1,
+            self.k2,
+            self.d1,
+            thickness,
+            width,
+        )
+        return replace(
+            self,
+            vertices=vertices,
+            vertex_normals=vertex_normals,
+            face_normals=face_normals,
+            k1=k1,
+            k2=k2,
+            d1=d1,
+            thickness=thickness.copy(),
+            tow_count=None if self.tow_count is None else self.tow_count.copy(),
+        )
 
     def save(self, path):
         """Write the surface as one NPZ file (`surface.npz` in the plan folder)."""
@@ -144,6 +187,8 @@ def build_surface(
         spine_tangents=tangents,
         face_tangents=face_tangents,
         face_section=face_section,
+        thickness=np.zeros(len(faces)),
+        tow_count=np.zeros(len(faces), dtype=np.int64),
     )
 
 

@@ -21,18 +21,20 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
-from digital_thread.planning import curvature, spine
+from digital_thread.planning import buildup, curvature, spine
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
 PLANNING = NOTEBOOK.with_name("02_PathPlanningNotebook.ipynb")
 
 
-def notebook_cell(marker, notebook=NOTEBOOK):
+def notebook_cell(marker, notebook=NOTEBOOK, namespace=None):
+    """Run the code cell starting with `marker` on its own, or after the cells
+    whose namespace is given (a cell that uses an earlier cell's functions)."""
     cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
     for cell in cells:
         source = "".join(cell["source"])
         if cell["cell_type"] == "code" and source.startswith(marker):
-            namespace = {}
+            namespace = dict(namespace or {})
             # Running the repo's own notebook cell is the point of this test.
             exec(compile(source, f"notebook:{marker}", "exec"), namespace)  # noqa: S102
             return namespace
@@ -185,3 +187,31 @@ def test_curvature_matches_notebook():
         nb["gauss_bonnet"](vertices, faces, 9.0),
     )
     assert curvature.CHUNK == nb["CHUNK"]
+
+
+def test_build_up_matches_notebook():
+    nb = notebook_cell("# Build-up", PLANNING, notebook_cell("# Curvature", PLANNING))
+    vertices, faces = ref.load("torus").mesh()
+    rng = np.random.default_rng(7)
+    # A wavy path over the torus, and a single point (a degenerate polyline).
+    u = np.linspace(0, 1, 60)
+    path = vertices[rng.integers(0, len(vertices), 1)] + np.column_stack(
+        [20 * np.sin(6 * u), 300 * u, 10 * np.cos(4 * u)]
+    )
+    m = len(faces)
+    record = np.zeros(m), np.zeros(m, dtype=np.int64)
+    ours, theirs = record, record
+    for polyline in (path, path[:1], path[::-1]):
+        ours = buildup.add_tow(*ours, vertices, faces, polyline, 6.35, 0.1)
+        theirs = nb["add_tow"](*theirs, vertices, faces, polyline, 6.35, 0.1)
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert ours[1].max() == 2  # the reversed path lays a second tow
+    normal, _, k1, k2, d1 = curvature.curvature(vertices, faces, 9.0)
+    flip = np.flatnonzero(ours[0] > 0)[:10]
+    k1[flip] = 1e4  # k t > 1: the order flips, k1 and k2 swap
+    args = (vertices, faces, normal, k1, k2, d1, ours[0], 6.35)
+    offset = buildup.offset_surface(*args)
+    for a, b in zip(offset, nb["offset_surface"](*args), strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert (offset[3][flip] < 0).all()  # swapped: k1 is the torus's k2 now

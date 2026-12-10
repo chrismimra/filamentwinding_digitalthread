@@ -5,6 +5,7 @@ only what later slices rely on, against the exact values of the reference helper
 Planning mesh 1 mm (P0 convention).
 """
 
+import dataclasses
 import json
 
 import numpy as np
@@ -325,3 +326,98 @@ def test_dimple_cap_is_concave_in_every_direction():
     cap = m._on_cap(centroids)[0] & (rim > s.settings["fit_radius"])
     assert cap.sum() > 1000
     assert (s.k2[cap] > 0).all()  # k1 >= k2 > 0
+
+
+# Build-up (ticket 5)
+
+TOW_WIDTH, TOW_THICKNESS = 6.35, 0.1  # mm, material defaults
+BANDS = 10
+BAND_START = 200 - BANDS * TOW_WIDTH / 2  # mm: the banded zone is centred on y = 200
+BANDED = {}
+
+
+def _banded():
+    """The cylinder with 10 adjacent hoop bands (bare, with the record) and its
+    offset surface, built once per test session."""
+    if not BANDED:
+        bare = surface("cylinder")
+        m = len(bare.faces)
+        s = dataclasses.replace(  # fresh record: the cached surface stays untouched
+            bare, thickness=np.zeros(m), tow_count=np.zeros(m, dtype=np.int64)
+        )
+        phi = np.linspace(0, 2 * np.pi, 721)
+        for i in range(BANDS):
+            y = BAND_START + (i + 0.5) * TOW_WIDTH
+            circle = np.column_stack(
+                [50 * np.cos(phi), np.full_like(phi, y), 50 * np.sin(phi)]
+            )
+            s.add_tow(circle, TOW_WIDTH, TOW_THICKNESS)
+        BANDED["bare"], BANDED["offset"] = s, s.offset_surface(TOW_WIDTH)
+    return BANDED["bare"], BANDED["offset"]
+
+
+def _inner_zone(y):
+    """True more than one band inside the ends of the banded zone."""
+    return (y > BAND_START + TOW_WIDTH) & (y < BAND_START + (BANDS - 1) * TOW_WIDTH)
+
+
+def test_build_surface_starts_with_an_empty_build_up_record():
+    s = surface("cylinder")
+    assert s.thickness.shape == s.tow_count.shape == (len(s.faces),)
+    assert not s.thickness.any() and not s.tow_count.any()
+
+
+def test_ten_hoop_bands_lay_one_tow_on_every_face_inside_the_banded_zone():
+    s, _ = _banded()
+    inner = _inner_zone(s.vertices[s.faces].mean(axis=1)[:, 1])
+    assert inner.sum() > 1000
+    assert (s.tow_count[inner] == 1).all()
+    np.testing.assert_allclose(s.thickness[inner], TOW_THICKNESS, rtol=0, atol=1e-12)
+    assert s.tow_count.max() == 1  # adjacent bands do not overlap
+
+
+def test_ten_hoop_bands_add_the_volume_of_the_tows():
+    s, _ = _banded()
+    tri = s.vertices[s.faces]
+    area = (
+        np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        / 2
+    )
+    exact = BANDS * TOW_WIDTH * TOW_THICKNESS * 2 * np.pi * 50
+    assert np.sum(s.thickness * area) == pytest.approx(exact, rel=0.10)
+
+
+def test_offset_surface_lies_one_tow_thickness_out_inside_the_banded_zone():
+    s, o = _banded()
+    inner = _inner_zone(s.vertices[:, 1])
+    assert np.abs(_rho(o.vertices[inner]) - 50.1).max() < 0.01
+    outside = (s.vertices[:, 1] < BAND_START - TOW_WIDTH) | (
+        s.vertices[:, 1] > BAND_START + (BANDS + 1) * TOW_WIDTH
+    )
+    assert np.array_equal(o.vertices[outside], s.vertices[outside])  # bare there
+
+
+def test_offset_surface_updates_curvature_analytically_and_keeps_the_spine():
+    s, o = _banded()
+    inner = _inner_zone(s.vertices[s.faces].mean(axis=1)[:, 1])
+    exact = -1 / 50.1
+    assert (np.abs(o.k2[inner] - exact) <= max(0.05 * abs(exact), 0.001)).all()
+    assert (o.k1 >= o.k2).all()
+    assert np.allclose(np.sum(o.d1 * o.face_normals, axis=1), 0, atol=1e-9)
+    # Normals recomputed: radial where the offset is uniform (the ramp at the
+    # zone's ends tilts them, by design).
+    centroids = o.vertices[o.faces].mean(axis=1)
+    normal = ref.load("cylinder").normal(centroids)
+    assert _angle_deg(o.face_normals[inner], normal[inner]).max() < 0.5
+    for name in ("faces", "spine_stations", "spine_centroids", "face_tangents"):
+        assert np.array_equal(getattr(o, name), getattr(s, name)), name
+    assert np.array_equal(o.thickness, s.thickness)
+
+
+def test_save_load_round_trip_keeps_the_build_up_record(tmp_path):
+    s, _ = _banded()
+    s.save(tmp_path / "surface.npz")
+    loaded = Surface.load(tmp_path / "surface.npz")
+    assert np.array_equal(loaded.thickness, s.thickness)
+    assert np.array_equal(loaded.tow_count, s.tow_count)
+    assert loaded.tow_count.dtype == s.tow_count.dtype
