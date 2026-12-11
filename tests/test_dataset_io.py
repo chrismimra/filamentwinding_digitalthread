@@ -1,4 +1,5 @@
 import json
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -21,13 +22,20 @@ def test_path_round_trip(tmp_path):
     assert dataset.read_path(tmp_path / "copy.csv") == pytest.approx(path)
 
 
-def test_polarisation_maps_round_trip(tmp_path):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_polarisation_maps_round_trip(
+    tmp_path, monkeypatch, savez_compressed, compressed
+):
+    if compressed:  # as in production
+        monkeypatch.setattr(np, "savez_compressed", savez_compressed)
     rng = np.random.default_rng(4)
     s0, dolp, aolp = rng.uniform(0, 1, (3, 5, 7)).astype(np.float32)
     dolp[0, 0] = aolp[0, 0] = np.nan
     maps = dataset.PolarisationMaps(s0, dolp, aolp)
     dataset.write_polarisation(tmp_path, "rev000", maps)
-    assert (tmp_path / "rev000_polarisation.npz").exists()
+    with zipfile.ZipFile(tmp_path / "rev000_polarisation.npz") as file:
+        kinds = {entry.compress_type for entry in file.infolist()}
+    assert kinds == {zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED}
     back = dataset.read_polarisation(tmp_path, "rev000")
     for name, expected in (("s0", s0), ("dolp", dolp), ("aolp", aolp)):
         np.testing.assert_array_equal(getattr(back, name), expected)

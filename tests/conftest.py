@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # Qt without a window
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from digital_thread import dataset, geometry
@@ -17,6 +18,16 @@ def _load_with_geometry(name):
     run = dataset.read_run(SYNTHETIC / name / "run")
     cal = dataset.read_calibration(run.calibration_folder)
     return run, cal, geometry.compute(cal)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def savez_compressed():
+    """NPZ files are saved uncompressed in the tests (compression took minutes).
+    The value is the real `np.savez_compressed`."""
+    real = np.savez_compressed
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(np, "savez_compressed", np.savez)
+        yield real
 
 
 @pytest.fixture
