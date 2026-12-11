@@ -16,3 +16,6 @@ src/synthetic_data/
 
 #real-world validation data
 demoData/realWorld/
+
+#smoothed planning mesh (tools/smooth_seam.py), regenerated from Banana 1.STEP
+demoData/Banana 1 smoothed.stl
