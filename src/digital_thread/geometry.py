@@ -66,16 +66,19 @@ def project(cal: Calibration, points):
     return cal.K[0, 0] * xd + cal.K[0, 2], cal.K[1, 1] * yd + cal.K[1, 2]
 
 
-def pixel_rays(cal: Calibration) -> np.ndarray:
-    """Unit world ray per super-pixel centre, shape (h, w, 3)."""
-    w, h = cal.image_size
-    u, v = np.meshgrid(np.arange(w, dtype=float), np.arange(h, dtype=float))
+def pixel_rays(cal: Calibration, inside) -> np.ndarray:
+    """Unit world ray through the centre of each super-pixel inside the mask, (n, 3)."""
+    v, u = np.nonzero(inside)
     xd = (u - cal.K[0, 2]) / cal.K[0, 0]
     yd = (v - cal.K[1, 2]) / cal.K[1, 1]
     x, y = xd.copy(), yd.copy()
+    moving = np.arange(len(x))  # pixels not yet at their exact fixed point
     for _ in range(50):  # fixed-point inversion of the distortion
-        fx, fy = _distort(x, y, cal.distortion)
-        x, y = x - (fx - xd), y - (fy - yd)
+        x0, y0 = x[moving], y[moving]
+        fx, fy = _distort(x0, y0, cal.distortion)
+        x1, y1 = x0 - (fx - xd[moving]), y0 - (fy - yd[moving])
+        x[moving], y[moving] = x1, y1
+        moving = moving[(x1 != x0) | (y1 != y0)]
     rays = np.stack([x, y, np.ones_like(x)], axis=-1) @ cal.R  # R^T per pixel
     return rays / np.linalg.norm(rays, axis=-1, keepdims=True)
 
@@ -252,7 +255,7 @@ def compute(cal: Calibration) -> RunGeometry:
     w, h = cal.image_size
     scene = _scene(cal)
     inside = crop_mask(cal)
-    points, normals = cast(cal, camera_centre(cal), pixel_rays(cal)[inside], scene)
+    points, normals = cast(cal, camera_centre(cal), pixel_rays(cal, inside), scene)
     point = np.full((h, w, 3), np.nan, dtype=np.float32)
     normal = np.full((h, w, 3), np.nan, dtype=np.float32)
     point[inside], normal[inside] = points, normals
