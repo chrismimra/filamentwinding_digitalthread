@@ -8,11 +8,12 @@ from planning_reference import DATA, surface
 from test_notebook_reference import PLANNING, notebook_cell
 
 from digital_thread import dataset
-from digital_thread.planning import Surface, analyse
+from digital_thread.planning import Surface, analyse, march
 from digital_thread.planning import viewer as viewer_module
 from digital_thread.planning.cell import Machine
 from digital_thread.planning.kuka import parse_krl
 from digital_thread.planning.viewer import Viewer
+from digital_thread.planning.viewer_layers import add_path
 
 P1_LAYERS = {
     "winding surface",
@@ -277,6 +278,73 @@ def test_command_line_takes_a_program_and_a_machine(tmp_path):
     args += ["--machine", str(machine)]
     assert viewer_module.main(args) == 0
     assert png.is_file()
+
+
+# P3 paths ----------------------------------------------------------------------
+
+
+def test_path_layer_steps_along_the_path_and_turns_with_the_mandrel():
+    s = surface("cylinder", None, 5.0)
+    path = march(s, [50.0, 100.0, 0.0], 45, 1, 200.0)
+    v = Viewer(s, off_screen=True)
+    add_path(v, path)
+    add_path(v, march(s, [50.0, 300.0, 0.0], 45, -1, 100.0))  # a second one
+    assert {"path", "path'"} <= set(v.layers)
+    actor = v.layers["path"].actors[0]
+    for i in (1, 20, len(path.points) - 1):
+        v.step(i)
+        assert _data(actor).n_cells == 2 * i  # laid up to point i
+        x, y, z = path.points[i]
+        assert f"({x:.1f}, {y:.1f}, {z:.1f}) mm" in v.step_text.GetText(2)
+    ribbon = _data(actor).points.reshape(-1, 3, 3)
+    np.testing.assert_allclose(ribbon[:, 1], path.points, atol=1e-4)
+    v.set_machine(Machine(e1_offset=30.0))
+    np.testing.assert_array_equal(np.asarray(actor.user_matrix), v.matrix)
+    assert v.screenshot().std() > 0
+    v.plotter.close()
+
+
+def test_path_is_coloured_by_its_slippage_and_its_summary_shown():
+    s = surface("cylinder", None, 5.0)
+    path = march(s, [50.0, 100.0, 0.0], 45, 1, 100.0, slip=0.1, mu=(0.2, 0.2))
+    path.lam[:5], path.bridges[:5] = np.nan, True  # as if it bridged at its start
+    v = Viewer(s, off_screen=True)
+    add_path(v, path)
+    v.step(20)
+    ribbon = _data(v.layers["path"].actors[0])
+    ratio = ribbon.active_scalars.reshape(-1, 3)
+    np.testing.assert_allclose(ratio, np.repeat(path.ratio[:, None], 3, 1))
+    table = v.layers["path"].actors[0].mapper.lookup_table
+    assert table.scalar_range == (0.0, 1.0)
+    assert table.above_range_color == "red" and table.nan_color == "magenta"
+    markers = _data(v.layers["path"].actors[1])
+    np.testing.assert_allclose(markers.points, path.points[:5], atol=1e-4)
+    text = v.layers["path summary"].actors[0].GetText(3)
+    assert "lambda" in text and "5 bridging points" in text and "complete" in text
+    assert v.layers["path summary"].visible
+    assert not v.layers["surface summary"].visible
+    v.plotter.close()
+
+
+def test_failed_path_shows_a_cross_at_its_end_and_the_reason():
+    s = surface("cylinder", None, 5.0)
+    failed = march(s, [50.0, 380.0, 0.0], 45, 1, 100.0)
+    v = Viewer(s, off_screen=True)
+    add_path(v, march(s, [50.0, 100.0, 0.0], 45, 1, 50.0), name="good")
+    add_path(v, failed, name="bad")
+    assert len(v.layers["good"].actors) == 1
+    _, cross = v.layers["bad"].actors
+    np.testing.assert_allclose(_data(cross).center, failed.points[-1], atol=1e-3)
+    assert _data(cross).n_lines == 2
+    text = v.layers["path summary"].actors[0].GetText(3)
+    assert "good: Path" in text and "bad: Path" in text
+    assert "surface edge" in text
+    v.layers["bad"].visible = False
+    assert not any(_shown(v.layers["bad"]))
+    v.set_machine(Machine(e1_offset=30.0))
+    np.testing.assert_array_equal(np.asarray(cross.user_matrix), v.matrix)
+    assert v.screenshot().std() > 0
+    v.plotter.close()
 
 
 # P2 mandrel analysis ------------------------------------------------------------

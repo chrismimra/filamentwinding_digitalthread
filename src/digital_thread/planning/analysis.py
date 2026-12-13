@@ -24,6 +24,9 @@ from digital_thread.planning.spine import PLANE_TOL
 WINDABLE, RESTRICTED, UNWINDABLE, NONWIND = 0, 1, 2, 3
 CLASSES = ("windable", "restricted", "unwindable", "non-wind area")  # by class code
 
+FLATNESS_TOL = 0.0005  # 1/mm: curvatures up to it count as flat
+EDGE_MARGIN = 2.0  # mm: faces this close to a surface edge take interior curvature
+
 
 def curvature_class(k1, k2, tol):
     """Class code (m,) of each face from its principal curvatures k1 >= k2 (1/mm,
@@ -495,7 +498,7 @@ def concave_regions(surface, face_class, centre, half, face_area, min_depth):
 
 
 def analyse(
-    surface, flatness_tol=0.0005, edge_margin=2.0, min_depth=0.5
+    surface, flatness_tol=FLATNESS_TOL, edge_margin=EDGE_MARGIN, min_depth=0.5
 ) -> MandrelAnalysis:
     """Analyse the P1 surface as it is given (no remeshing): the windability class
     and admissible winding angles of every face, per spine section the admissible

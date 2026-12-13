@@ -1,8 +1,8 @@
 """The slices' layers of the viewer (notebook 02, P8a and later slices).
 
 Each slice adds its results to a `viewer.Viewer` through the viewer's public API
-(`add_layer`, `add_stepper`, `set_steps`, `turn`, `labels`, `scalar_layer`,
-`add_panel`, `in_front`), one function per slice:
+(`add_layer`, `extend_layer`, `add_stepper`, `set_steps`, `turn`, `labels`,
+`scalar_layer`, `add_panel`, `in_front`), one function per slice:
 
 - `add_tows` (P8a): tow files snapped to the surface and shown as ribbons of tow
   width; the slider (and the Left/Right keys) steps through their points, each
@@ -16,6 +16,9 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
   "admissible alpha width" (width of the admissible winding angle range per
   face), the "region numbers" at the listed concave regions and the analysis
   summary in the text panel (switchable with the surface summary).
+- `add_path` (P3): a path of the path engine as a ribbon of tow width coloured by
+  |lambda|/mu, with its bridging points, the end of a failed path and its summary;
+  the slider steps along its points like those of a tow file.
 """
 
 from dataclasses import dataclass
@@ -27,6 +30,7 @@ import pyvista as pv
 from digital_thread import dataset, geometry
 from digital_thread.planning import kuka
 from digital_thread.planning.analysis import CLASSES, MandrelAnalysis
+from digital_thread.planning.curvature import face_frames
 from digital_thread.planning.surface import TOW_WIDTH
 
 TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "teal")
@@ -34,6 +38,10 @@ TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "te
 CLASS_COLOURS = ("mediumseagreen", "gold", "firebrick", "dimgrey")
 ALPHA_CMAP = "viridis"  # admissible alpha width, 0 to 180 deg
 NONE_COLOUR = "magenta"  # faces that admit no alpha (unwindable, non-wind area)
+# The path: |lambda|/mu from 0 to 1, where it slips, where it bridges.
+RATIO_CMAP, SLIP_COLOUR, BRIDGE_COLOUR = "viridis", "red", "magenta"
+RATIO_BAR = "|lambda| / mu"
+CROSS = 10.0  # mm, half the length of the cross at the end of a failed path
 
 
 # Tows -----------------------------------------------------------------------
@@ -41,11 +49,10 @@ NONE_COLOUR = "magenta"  # faces that admit no alpha (unwindable, non-wind area)
 
 @dataclass
 class Tow:
-    """One tow file in the viewer: its points snapped to the surface (STEP frame)
-    and its ribbon, revealed point by point."""
+    """One tow in the viewer, from a tow file or a path: its points on the surface
+    (STEP frame) and its ribbon, revealed point by point."""
 
     name: str  # layer name
-    file: Path
     points: np.ndarray  # (n, 3) mm, on the planning mesh
     normals: np.ndarray  # (n, 3) unit surface normals
     offset: int  # global step of its first point
@@ -75,22 +82,32 @@ def add_tows(viewer, files, width=TOW_WIDTH):
         points, normals = geometry.closest_points(
             s.vertices, s.faces, s.vertex_normals, dataset.read_path(file), scene
         )
-        mesh = tow_ribbon(points, normals, width)
-        colour = TOW_COLOURS[len(viewer.tows) % len(TOW_COLOURS)]
-        actor = viewer.plotter.add_mesh(mesh, color=colour, smooth_shading=False)
-        viewer.in_front(actor, 3)
-        name = f"tow {file.stem}"
-        while name in viewer.layers:
-            name += "'"
-        tow = Tow(name, file, points, normals, viewer.n_steps, mesh, mesh.faces.copy())
-        viewer.tows.append(tow)
-        viewer.add_layer(name, actor)
-        if viewer.playback is None:
-            viewer.add_stepper(tow.show_up_to)
-            viewer.set_steps(viewer.n_steps + len(points))
-            viewer.step_label = lambda i: _tow_label(viewer, i)
+        _add_tow(viewer, f"tow {file.stem}", points, normals, width)
     viewer.step(viewer.n_steps - 1)
     return viewer.tows
+
+
+def _add_tow(viewer, name, points, normals, width, scalars=None, **style):
+    """One tow as a ribbon layer, its points appended to the viewer's steps; `style`
+    for `add_mesh`, with `scalars` per point of the tow."""
+    mesh = tow_ribbon(points, normals, width)
+    if scalars is None:
+        style.setdefault("color", TOW_COLOURS[len(viewer.tows) % len(TOW_COLOURS)])
+    else:
+        mesh.point_data["scalars"] = np.repeat(scalars, 3)  # across the ribbon
+        style["scalars"] = "scalars"
+    actor = viewer.plotter.add_mesh(mesh, smooth_shading=False, **style)
+    viewer.in_front(actor, 3)
+    while name in viewer.layers:
+        name += "'"
+    tow = Tow(name, points, normals, viewer.n_steps, mesh, mesh.faces.copy())
+    viewer.tows.append(tow)
+    viewer.add_layer(name, actor)
+    if viewer.playback is None:
+        viewer.add_stepper(tow.show_up_to)
+        viewer.set_steps(viewer.n_steps + len(points))
+        viewer.step_label = lambda i: _tow_label(viewer, i)
+    return tow
 
 
 def _tow_label(viewer, i):
@@ -130,6 +147,88 @@ def tow_ribbon(points, normals, width):
         axis=1,
     ).reshape(-1, 5)
     return pv.PolyData(vertices, quads.ravel())
+
+
+# P3 path ------------------------------------------------------------------------
+
+
+def add_path(viewer, path, name="path", width=TOW_WIDTH):
+    """A path of the path engine (engine.TowPath) as the layer `name`, appended to
+    `viewer.tows`: a ribbon of `width` (mm) coloured by |lambda|/mu from 0 to 1
+    (SLIP_COLOUR above, BRIDGE_COLOUR where it bridges), its bridging points as
+    markers and a cross at the end of a failed path; the steps run along its points.
+    Its summary joins the "path summary" panel, switchable with the surface summary."""
+    p = viewer.plotter
+    tow = _add_tow(
+        viewer,
+        name,
+        path.points,
+        path.normals,
+        width,
+        path.ratio,
+        clim=(0.0, 1.0),
+        cmap=RATIO_CMAP,
+        above_color=SLIP_COLOUR,
+        nan_color=BRIDGE_COLOUR,
+        show_scalar_bar=RATIO_BAR not in p.scalar_bars,
+        scalar_bar_args={
+            "title": RATIO_BAR,
+            "vertical": True,
+            "position_x": 0.86,
+            "title_font_size": 14,
+            "position_y": 0.3,
+            "above_label": "slips",
+            "nan_annotation": True,
+        },
+    )
+    markers = []
+    if path.bridges.any():
+        markers.append(
+            p.add_mesh(
+                pv.PolyData(path.points[path.bridges]),
+                color=BRIDGE_COLOUR,
+                point_size=9,
+                render_points_as_spheres=True,
+            )
+        )
+    if path.failure is not None:
+        markers.append(
+            p.add_mesh(
+                _cross(path.points[-1], path.normals[-1]),
+                color=SLIP_COLOUR,
+                line_width=5,
+                render_lines_as_tubes=True,
+            )
+        )
+    viewer.extend_layer(tow.name, markers)
+    _path_summary(viewer, f"{tow.name}: {path.summary()}")
+    viewer.step(viewer.n_steps - 1)
+    return tow
+
+
+def _cross(point, normal):
+    """A cross (PolyData of two lines) in the tangent plane at a point."""
+    a, b = (t[0] * CROSS for t in face_frames(normal[None]))
+    ends = point + np.stack([a, -a, b, -b])
+    return pv.PolyData(ends, lines=[2, 0, 1, 2, 2, 3])
+
+
+def _path_summary(viewer, text):
+    """Add a path's summary to the "path summary" panel."""
+    if "path summary" in viewer.layers:
+        panel = viewer.layers["path summary"].actors[0]
+        viewer.set_info(f"{panel.GetText(3)}\n{text}", panel)
+        return
+    panel = viewer.add_panel()
+    viewer.set_info(text, panel)
+    _add_summary(viewer, "path summary", panel)
+
+
+def _add_summary(viewer, name, panel):
+    """A slice's text panel as the layer `name`, switchable with the surface summary."""
+    if "surface summary" not in viewer.layers:
+        viewer.add_layer("surface summary", viewer.info, group="summary")
+    viewer.add_layer(name, panel, group="summary")
 
 
 # KUKA program -----------------------------------------------------------------
@@ -260,8 +359,7 @@ def add_analysis(viewer, analysis):
     viewer.add_layer("region numbers", actors)
     info = viewer.add_panel()
     viewer.set_info(analysis.summary(), info)
-    viewer.add_layer("analysis summary", info, group="summary")
-    viewer.add_layer("surface summary", viewer.info, group="summary", visible=False)
+    _add_summary(viewer, "analysis summary", info)
     viewer.analysis = AnalysisView(analysis, labels, info)
     p.render()
     return viewer.analysis

@@ -6,11 +6,12 @@ the text panels. Each layer is switchable (`viewer.layers[name].visible`, and a
 checkbox in the window). Layers of one `group` are exclusive: switching one on
 switches the others off (the colour layers share one colour bar slot this way).
 
-Every slice adds its results through the public API (`add_layer`, `add_stepper`,
-`set_steps`, `turn`, `labels`, `scalar_layer`, `add_panel`, `in_front`); the
-layers of the slices so far are in `viewer_layers`: tow files (`add_tows`), a KUKA
-program (`add_program`) and the P2 mandrel analysis (`add_analysis`).
-`Viewer(surface, tows=..., program=..., analysis=...)` calls them.
+Every slice adds its results through the public API (`add_layer`, `extend_layer`,
+`add_stepper`, `set_steps`, `turn`, `labels`, `scalar_layer`, `add_panel`,
+`in_front`); the layers of the slices so far are in `viewer_layers`: tow files
+(`add_tows`), a KUKA program (`add_program`) and the P2 mandrel analysis
+(`add_analysis`), which `Viewer(surface, tows=..., program=..., analysis=...)` calls,
+and P3 paths (`add_path`, called on the viewer).
 
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
@@ -42,7 +43,9 @@ INFO_WIDTH = 80  # characters per line of the text panel
 CURVATURE_CMAP = "coolwarm"  # concave positive: red concave, blue convex
 # The one colour bar slot of the colour layers (one shown at a time).
 SCALAR_BAR = {"position_x": 0.3, "position_y": 0.02, "width": 0.4}
-SPELLED = str.maketrans({"α": "alpha", "∪": "U"})  # not in the VTK font
+SPELLED = str.maketrans(
+    {"α": "alpha", "λ": "lambda", "μ": "mu", "∪": "U"}
+)  # not in the VTK font
 
 
 class Layer:
@@ -103,7 +106,7 @@ class Viewer:
         self._steppers = []  # callables step(i) of the layers that move
         self.slider = None
         self.step_label = None  # callable i -> text of the step panel
-        # What the slice layers added (viewer_layers): Tow per tow file, the
+        # What the slice layers added (viewer_layers): Tow per tow file or path, the
         # Playback of a KUKA program, the AnalysisView of the P2 analysis.
         self.tows = []
         self.playback = None
@@ -142,10 +145,7 @@ class Viewer:
         if not isinstance(actors, (list, tuple)):
             actors = [actors]
         if frame == "mandrel":
-            for actor in actors:
-                if isinstance(actor, pv.Actor):  # not colour bars or labels
-                    actor.user_matrix = self.matrix
-                    self._mandrel_actors.append(actor)
+            self._turn_with_mandrel(actors)
         layer = Layer(self, name, actors, group)
         self.layers[name] = layer
         y = 10 + (len(self.layers) - 1) * (CHECKBOX_SIZE + CHECKBOX_GAP)  # px
@@ -161,6 +161,17 @@ class Viewer:
         )
         self.set_visible(layer, visible)
         return layer
+
+    def _turn_with_mandrel(self, actors):
+        for actor in actors:
+            if isinstance(actor, pv.Actor):  # not colour bars or labels
+                actor.user_matrix = self.matrix
+                self._mandrel_actors.append(actor)
+
+    def extend_layer(self, name, actors):
+        """Add `actors` (STEP frame, turning with the mandrel) to a layer."""
+        self._turn_with_mandrel(actors)
+        self.layers[name].actors += actors
 
     def set_visible(self, layer, on):
         """Show or hide `layer` (and its checkbox state), without rendering; a
@@ -235,8 +246,8 @@ class Viewer:
     def set_info(self, text, panel=None):
         """The text of a panel (default `self.info`, the surface summary), e.g. a
         slice's summary; long lines are wrapped and cut so the panel keeps a
-        readable font size. Characters the VTK font lacks are spelled out (alpha,
-        U)."""
+        readable font size. Characters the VTK font lacks are spelled out
+        (SPELLED)."""
         text = text.translate(SPELLED)
         lines = [
             wrapped

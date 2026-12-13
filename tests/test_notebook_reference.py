@@ -21,7 +21,7 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
-from digital_thread.planning import analysis, buildup, curvature, spine
+from digital_thread.planning import analysis, buildup, curvature, engine, spine
 from digital_thread.planning.cell import cell_transform
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
@@ -311,6 +311,84 @@ def test_concave_regions_match_notebook():
         "wind",
         "fill",
     )
+
+
+def _path_engine():
+    """The path engine cell's namespace, and a surface to march on: the torus's STL
+    facets with a tilted axis, a spine with a tangent of its own at each station and
+    random curvatures (some bridge)."""
+    namespace = notebook_cell("# Curvature", PLANNING)
+    namespace.update(notebook_cell("# Windability", PLANNING))
+    nb = notebook_cell("# Path engine:", PLANNING, namespace)
+    vertices, faces = ref.load("torus").mesh()
+    rng = np.random.default_rng(17)
+    spine_args = (np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03]))
+    spine_args += (np.linspace(0.0, 400.0, 41), rng.normal(size=(41, 3)) + [0, 5, 0])
+    k = np.sort(rng.normal(0, 0.01, (len(faces), 2)), axis=1)[:, ::-1]
+    normals = curvature.face_normals(vertices, faces)
+    curvatures = (k[:, 0], k[:, 1], curvature.face_frames(normals)[0])
+    return nb, rng, vertices, faces, normals, spine_args, curvatures
+
+
+def test_path_directions_and_tendencies_match_notebook():
+    nb, rng, vertices, faces, normals, spine_args, curvatures = _path_engine()
+    centroids = vertices[faces].mean(axis=1)
+    at = engine.spine_tangent(centroids, *spine_args)
+    np.testing.assert_array_equal(at, nb["spine_tangent"](centroids, *spine_args))
+    for f in rng.choice(len(faces), 10):
+        args = (at[f], normals[f], rng.uniform(0, 90), rng.choice([-1, 1]))
+        np.testing.assert_array_equal(
+            engine.path_direction(*args), nb["path_direction"](*args)
+        )
+    assert engine.path_direction(normals[0], normals[0], 45, 1) is None
+    assert nb["path_direction"](normals[0], normals[0], 45, 1) is None
+    directions = np.cross(normals, rng.normal(size=normals.shape))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    arc = np.append(0, np.cumsum(rng.uniform(0, 3, len(faces) - 1)))
+    turns = rng.normal(0, 0.01, len(faces))
+    results = []
+    for get in (engine.__dict__, nb):
+        kappa_n = get["normal_curvature"](directions, *curvatures)
+        kappa_g = get["geodesic_curvature"](turns, arc, 6.35)
+        lam = get["slippage_tendency"](kappa_g, kappa_n, 0.0005)
+        alpha = get["winding_angle"](directions, at, normals)
+        results.append((kappa_n, kappa_g, lam, alpha))
+    for a, b in zip(*results, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_path_engine_matches_notebook():
+    nb, rng, vertices, faces, normals, spine_args, curvatures = _path_engine()
+    centroids = vertices[faces].mean(axis=1)
+    across = engine.neighbour_faces(faces)
+    np.testing.assert_array_equal(across, nb["neighbour_faces"](faces))
+    assert (across == -1).any()  # the torus's open ends
+    nonwind = rng.random(len(faces)) < 0.0005
+    ended = set()
+    middle = np.flatnonzero(np.abs(centroids[:, 1] - 200) < 50)
+    for f in rng.choice(middle, 10):
+        angle = rng.uniform(0, 90), rng.choice([-1, 1])
+        d = engine.hold_angle(*angle, normals, *spine_args)(centroids[f], f)
+        # Anywhere in the face, and aimed at one of its vertices.
+        aimed = vertices[faces[f][0]] - centroids[f]
+        for direction in (d, aimed / np.linalg.norm(aimed)):
+            args = (vertices, faces, normals, across, nonwind)
+            args += (centroids[f], f, direction, 400.0)
+            for steer in ("geodesic", "slippage", "angle"):
+                results = []
+                for get in (engine.__dict__, nb):
+                    turn = aim = None
+                    if steer == "slippage":
+                        turn = get["hold_slippage"](0.2, *curvatures, 0.0005)
+                    elif steer == "angle":
+                        aim = get["hold_angle"](*angle, normals, *spine_args)
+                    results.append(get["trace_path"](*args, turn, aim))
+                for a, b in zip(*results, strict=True):
+                    np.testing.assert_array_equal(a, b)
+                ended.add(results[0][-1])
+    assert ended >= {None, "non-wind area", "surface edge"}
+    for name in ("VERTEX_TOL", "TURNS_BACK"):
+        assert getattr(engine, name) == nb[name]
 
 
 def test_cell_frame_matches_notebook():
