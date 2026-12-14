@@ -14,6 +14,7 @@ from scipy.spatial import cKDTree
 
 from digital_thread.geometry import mesh_scene
 from digital_thread.planning import march
+from digital_thread.planning.engine import smooth_path
 from digital_thread.touch_down import body_angle
 
 Y0 = 150.0  # mm: start of the paths on the cylinders, at +X
@@ -51,8 +52,8 @@ def test_elliptic_geodesic_is_a_straight_line_unrolled():
     m = ref.load("elliptic")
     s = ref.surface("elliptic")
     path = march(s, [m.a, 20.0, 0.0], 45, 1, np.sqrt(2) * m.perimeter)
-    s_y = m.unroll(path.points[::5])
-    arc = path.arc_length[::5] / np.sqrt(2)
+    s_y = m.unroll(path.points)
+    arc = path.arc_length / np.sqrt(2)
     around = np.mod(s_y[:, 0] - s_y[0, 0] - arc + 100, m.perimeter) - 100
     along = s_y[:, 1] - s_y[0, 1] - arc
     assert arc[-1] == pytest.approx(m.perimeter, abs=5)
@@ -124,9 +125,15 @@ def test_paths_aimed_at_vertices_neither_stop_nor_loop():
         chord = _perimeter(s) * turn[w] / (2 * np.pi)
         alpha = np.degrees(np.arctan2(chord, y[w] - a[1]))
         path = march(s, a, alpha, 1, 150.0)
-        gap = np.linalg.norm(path.points - s.vertices[w], axis=1).min()
-        assert gap < 1e-3  # it meets the vertex
+        assert _distance(s.vertices[w], path.points) < 0.1  # it meets the vertex
         _assert_helix(s, path, alpha, 1, 150.0)
+
+
+def _distance(point, polyline):
+    """Distance (mm) from a point to a polyline."""
+    a, b = polyline[:-1], polyline[1:]
+    t = np.clip(np.sum((point - a) * (b - a), 1) / np.sum((b - a) ** 2, 1), 0, 1)
+    return np.linalg.norm(a + t[:, None] * (b - a) - point, axis=1).min()
 
 
 def _perimeter(s):
@@ -171,7 +178,7 @@ def test_path_fails_at_the_non_wind_area():
     path = march(s, [50.0, 290.0, 0.0], 10, 1, 500.0)
     assert path.failure == "non-wind area" and "non-wind area" in path.summary()
     assert np.hypot(*path.points[-1, [0, 2]]) == pytest.approx(20.0, abs=1.0)
-    assert not s.nonwind[path.faces].any()
+    assert not s.nonwind[path.faces[:-1]].any()  # the last at the edge
 
 
 def test_complete_path_has_no_failure():
@@ -234,10 +241,10 @@ def test_bridging_path_over_the_dimple(slip):
     path = march(s, start, 5, 1, 60.0, slip=slip)
     clear = cKDTree(m.rim(4000)).query(path.points)[0] > s.settings["fit_radius"]
     cap = m._on_cap(path.points)[0]
-    assert (cap & clear).sum() > 10
+    assert (cap & clear).sum() > 4  # samples 2 mm apart
     np.testing.assert_array_equal(path.bridges[clear], cap[clear])
     np.testing.assert_array_equal(np.isnan(path.lam), path.bridges)
-    assert not path.slips[path.bridges].any()
+    assert not path.slips[cap & clear].any()
     # Where it bridges the path does not turn: a great circle of the cap.
     q = path.points[cap & clear] - m.c
     assert np.linalg.svd(q)[1][2] / np.sqrt(len(q)) < 0.05
@@ -274,7 +281,7 @@ def test_angle_priority_on_the_cylinder(alpha, heading):
         [50.0, 200.0, 0.0],
         s.vertices[np.argmin(np.abs(s.vertices[:, 1] - 190))],
     ):
-        path = march(s, start, alpha, heading, 180.0, priority="angle")
+        path = march(s, start, alpha, heading, 180.0, priority="angle", mu=(10, 10))
         _assert_helix(s, path, alpha, heading, 180.0)
         assert np.abs(path.lam).max() < 0.01
         assert not path.slips.any()
@@ -338,8 +345,16 @@ def test_angle_priority_on_the_torus_has_the_analytic_slippage(
     ahead = cKDTree(s.vertices).query(
         centre + np.array([30.0, 0.0, 30.0 * (-1 if side == "outer" else 1)])
     )[1]
-    path = march(s, s.vertices[ahead], alpha, heading, 150.0, priority="angle")
+    # Friction does not limit it: the path at the constant angle to the spine.
+    path = march(
+        s, s.vertices[ahead], alpha, heading, 150.0, priority="angle", mu=(10, 10)
+    )
     assert path.failure is None
+    if alpha == 0 and side == "inner":
+        # Concave along the bend: nothing presses the tow on, the path runs as a
+        # geodesic and leaves the angle; no known answer.
+        assert np.abs(path.alpha).max() > 1.0
+        return
     assert np.abs(np.abs(path.alpha) - alpha).max() < 1.0
     kappa_g, d, p = _torus_kappa_g(m, path.points, alpha, heading)
     kappa_n = m.kappa_n(p, d)
@@ -351,6 +366,64 @@ def test_angle_priority_on_the_torus_has_the_analytic_slippage(
         assert error.max() < 0.02
     sure = np.abs(kappa_n) > 0.001
     np.testing.assert_array_equal(path.bridges[sure], (kappa_n > 0.0005)[sure])
+
+
+@pytest.mark.parametrize("heading", [1, -1])
+def test_angle_priority_turns_only_as_far_as_friction_allows(heading):
+    # Holding 45 deg to the torus's spine needs |lambda| up to about 0.15.
+    s = ref.surface("torus", None, 5.0)
+    start = [30.0, 200.0, ref.load("torus").section_centroid([200.0])[0, 2] - 30.0]
+    free, held = (
+        march(s, start, 45, heading, 250.0, priority="angle", mu=(mu, mu))
+        for mu in (10, 0.05)
+    )
+    assert np.nanmax(np.abs(free.lam)) > 0.1
+    assert np.nanpercentile(held.ratio, 95) <= 1.05
+    assert np.nanmax(held.ratio) <= 1.25  # by the averaging over a tow width
+    assert np.abs(np.abs(held.alpha) - 45).max() > 2  # it cannot hold the angle
+
+
+def _bent_prism(folder):
+    """An STL: a square tube (100 mm wide) about +Y, y = 0 ... 300, its sections
+    shifted along x by y^2 / 2000, so that its top face z = 50 is flat but the spine
+    bends; open ends, outward triangles."""
+    y = np.arange(0.0, 301.0, 10.0)
+    c = y**2 / 2000
+    corners = [(-50, -50), (50, -50), (50, 50), (-50, 50)]  # (x, z) ccw about +Y
+    rings = np.stack([np.stack([c + x, y, 0 * y + z], 1) for x, z in corners], 1)
+    vertices = rings.reshape(-1, 3)
+    triangles = []
+    for i in range(len(y) - 1):
+        for k in range(4):
+            a, b = 4 * i + k, 4 * i + (k + 1) % 4
+            triangles += [(a, a + 4, b), (b, a + 4, b + 4)]
+    import open3d as o3d
+
+    mesh = o3d.geometry.TriangleMesh(
+        o3d.utility.Vector3dVector(vertices),
+        o3d.utility.Vector3iVector(np.array(triangles, dtype=np.int32)),
+    )
+    mesh.compute_triangle_normals()
+    o3d.io.write_triangle_mesh(str(folder / "prism.stl"), mesh)
+    return folder / "prism.stl"
+
+
+def test_angle_priority_runs_straight_on_a_flat_face(tmp_path):
+    from digital_thread.planning import build_surface
+
+    s = build_surface(_bent_prism(tmp_path), ((0, 0, 0), (0, 1, 0)), None)
+    assert np.abs(s.face_normals[s.face_normals[:, 2] > 0.9] - [0, 0, 1]).max() < 1e-9
+    # 50 mm: clear of the top face's edges by more than the fit radius.
+    path = march(s, [0.0, 100.0, 50.0], 30, 1, 50.0, priority="angle", mu=(10, 10))
+    assert np.abs(path.points[:, 2] - 50).max() < 1e-9  # on the top face
+    chord = path.points[-1] - path.points[0]
+    off = np.cross(path.points - path.points[0], chord / np.linalg.norm(chord))
+    assert np.linalg.norm(off, axis=1).max() < 1e-6  # straight
+    # The spine (slope y / 1000) turns clockwise about +Z under it: alpha grows.
+    turned = np.degrees(np.arctan(path.points[[0, -1], 1] / 1000))
+    assert path.alpha[0] == pytest.approx(30.0)
+    assert path.alpha[-1] == pytest.approx(30.0 + (turned[1] - turned[0]), abs=0.3)
+    assert (path.lam == 0).all() and not path.slips.any()
 
 
 def test_angle_priority_excludes_a_set_slip():
@@ -379,14 +452,14 @@ def test_banana_paths_lie_on_the_surface_and_repeat():
             assert path.arc_length[-1] == pytest.approx(800.0)
         assert np.abs(path.alpha[0] - 45) < 0.1
         distance = scene.compute_distance(path.points.astype(np.float32)).numpy()
-        assert distance.max() < 1e-3
+        assert distance.max() < 0.1  # the smooth path leaves the facets (Specs)
         for name in ("points", "normals", "faces", "arc_length", "alpha"):
             np.testing.assert_array_equal(getattr(path, name), getattr(again, name))
 
 
 @pytest.mark.parametrize("alpha", [0, 45, 90])
 @pytest.mark.parametrize("heading", [1, -1])
-def test_banana_angle_priority_holds_the_angle_and_repeats(alpha, heading):
+def test_banana_angle_priority_runs_and_repeats(alpha, heading):
     s = _banana()
     start = [0, 50, 20] if heading == 1 else [0, 550, 20]
     path, again = (
@@ -394,8 +467,6 @@ def test_banana_angle_priority_holds_the_angle_and_repeats(alpha, heading):
     )
     assert path.failure or path.arc_length[-1] == pytest.approx(400.0)
     assert path.failure is None or path.arc_length[-1] < 400.0
-    off = np.abs(np.abs(path.alpha) - alpha)
-    assert np.percentile(off, 95) < 2.0
     for name in ("points", "alpha", "lam", "mu", "slips", "bridges"):
         np.testing.assert_array_equal(getattr(path, name), getattr(again, name))
 
@@ -418,16 +489,12 @@ def _assert_not_trapped(s, path):
         last[point] = i
 
 
-def test_angle_priority_fails_where_the_path_turns_back():
-    # It runs onto the body's end face, which has no winding angle to hold.
+def test_usage_path_runs_its_length_without_being_trapped():
+    # It used to run onto the body's end face and back and forth there.
     s = _banana()
     path = march(s, [0, 50, 20], 45, 1, 1500.0, priority="angle")
     _assert_not_trapped(s, path)
-    assert path.failure == "the path turns back"
-    assert path.points[-1, 1] == pytest.approx(700.0, abs=5.0)
-    assert 1000 < path.arc_length[-1] < 1100
-    x, y, z = path.points[-1]
-    assert f"turns back at ({x:.1f}, {y:.1f}, {z:.1f}) mm" in path.summary()
+    assert path.failure is None and path.arc_length[-1] == pytest.approx(1500.0)
 
 
 @pytest.mark.parametrize("alpha", [0, 20, 45, 70, 90])
@@ -439,3 +506,20 @@ def test_angle_priority_paths_are_never_trapped(alpha):
         path = march(s, c[f], alpha, rng.choice([1, -1]), 2000.0, priority="angle")
         _assert_not_trapped(s, path)
         assert path.failure or path.arc_length[-1] == pytest.approx(2000.0)
+
+
+def test_smooth_path_keeps_a_crease():
+    # Two straight legs at right angles, as over the edge of a body's end face: the
+    # spline must not cut the corner.
+    t = np.linspace(0, 20, 11)
+    leg = np.stack([t, 0 * t, 0 * t], 1)
+    points = np.concatenate([leg, [20, 0, 0] + leg[1:, [1, 0, 2]]])
+    arc = np.linspace(0, 40, 21)
+    samples, tangents, at = smooth_path(points, arc, 2.0, 0.015, 30.0)
+    np.testing.assert_allclose(at, arc)
+    np.testing.assert_allclose(samples, points, atol=1e-6)
+    np.testing.assert_allclose(
+        tangents[[0, 10, 11, -1]],
+        [[1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0]],
+        atol=1e-6,
+    )

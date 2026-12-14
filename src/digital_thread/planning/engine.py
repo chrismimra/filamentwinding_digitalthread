@@ -8,8 +8,10 @@ and the snapping of the start point, the friction, `TowPath` with its summary.
 """
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
+from scipy.interpolate import splev, splprep
 
 from digital_thread.geometry import closest_points, mesh_scene
 from digital_thread.planning.analysis import (
@@ -22,7 +24,9 @@ from digital_thread.planning.curvature import mesh_edges
 from digital_thread.planning.surface import TOW_WIDTH, Surface
 
 VERTEX_TOL = 1e-6  # mm: a path this close to a vertex runs through it
-TURNS_BACK = "the path turns back"  # why a path that cannot hold its angle ends
+SPACING = 2.0  # mm between the samples of the smooth path
+SMOOTHING = 0.015  # mm: rms distance of the smooth path from the marched one
+CREASE = 30.0  # degrees: a sharper turn of the marched path is an edge of the CAD
 MAX_SNAP = 5.0  # mm: a start point further off the winding surface is refused
 
 
@@ -47,18 +51,51 @@ def spine_tangent(points, axis_point, axis_dir, stations, tangents):
 
 
 def path_direction(tangent, normal, alpha, heading):
-    """Unit direction in the facet with outward normal n at the winding angle |alpha|
-    (deg) to the spine tangent, heading +1 towards +axis, -1 towards -axis:
+    """Unit direction in the tangent plane with unit normal n at the winding angle
+    |alpha| (deg) to the spine tangent, heading +1 towards +axis, -1 towards -axis:
     d = heading cos(alpha) t + sin(alpha) n x t, with t the spine tangent projected
-    onto the facet (Man et al. 2025, Fig. 8). n x t points to decreasing body angle,
-    the mandrel's only direction of rotation. None on a facet perpendicular to the
-    spine, which has no winding angle."""
+    onto the plane (Man et al. 2025, Fig. 8). n x t points to decreasing body angle,
+    the mandrel's only direction of rotation. None where the plane is perpendicular
+    to the spine, which has no winding angle."""
     t = tangent - (tangent @ normal) * normal
     size = np.linalg.norm(t)
     if size < 1e-9:
         return None
     a = np.radians(alpha)
     return (heading * np.cos(a) * t + np.sin(a) * np.cross(normal, t)) / size
+
+
+def interpolated_normal(vertices, faces, vertex_normals, points, face_ids):
+    """Unit surface normal (k, 3) at points (k, 3) on the faces `face_ids` (k,): the
+    vertex normals (Fu et al. 2017, eq. 14) interpolated barycentrically, the
+    smooth mandrel's normal rather than the facet's."""
+    v0, v1, v2 = (vertices[faces[face_ids, i]] for i in range(3))
+    e1, e2, w = v1 - v0, v2 - v0, points - v0
+    d11, d12, d22 = (np.sum(a * b, axis=1) for a, b in ((e1, e1), (e1, e2), (e2, e2)))
+    w1, w2 = np.sum(w * e1, axis=1), np.sum(w * e2, axis=1)
+    det = d11 * d22 - d12 * d12
+    b1, b2 = (d22 * w1 - d12 * w2) / det, (d11 * w2 - d12 * w1) / det
+    n = vertex_normals[faces[face_ids]]  # (k, 3 corners, 3)
+    n = (1 - b1 - b2)[:, None] * n[:, 0] + b1[:, None] * n[:, 1] + b2[:, None] * n[:, 2]
+    return n / np.linalg.norm(n, axis=1, keepdims=True)
+
+
+def aimed_direction(point, face, mesh, spine, alpha, heading):
+    """Unit direction in the facet `face` at `point` that holds the winding angle:
+    `path_direction` in the tangent plane of the normal interpolated at the point
+    (`interpolated_normal`), projected onto the facet along that normal, so that its
+    winding angle about the interpolated normal stays alpha. `mesh` is (vertices,
+    faces, vertex normals, face normals), `spine` as in `spine_tangent`. None where
+    there is no winding angle."""
+    vertices, faces, vertex_normals, face_normals = mesh
+    normal = interpolated_normal(vertices, faces, vertex_normals, point[None], [face])
+    tangent = spine_tangent(point[None], *spine)[0]
+    d = path_direction(tangent, normal[0], alpha, heading)
+    if d is None:
+        return None
+    facet = face_normals[face]
+    d = d - (d @ facet) / (normal[0] @ facet) * normal[0]
+    return d / np.linalg.norm(d)
 
 
 def winding_angle(directions, tangents, normals):
@@ -84,45 +121,136 @@ def stability_curvature(kappa_n, tol):
     return np.where(kappa_n > tol, np.nan, np.minimum(kappa_n, -tol))
 
 
-def geodesic_curvature(turns, arc_length, width):
-    """Geodesic curvature (k,) of a path (1/mm, positive towards n x tangent): the
-    angle turned from the parallel-transported tangent per path length (do Carmo
-    1976, Sec. 4-4), here from the straightest geodesic on the unfolded facets
-    (Polthier & Schmies 1998). Each turn (rad) is counted over the segment before its
-    point and averaged over the width (mm) around each point, within the path."""
-    total = np.cumsum(turns)
+def window_average(amounts, arc_length, width):
+    """Per path length, the average (k,) over the width (mm) around each point, within
+    the path, of a quantity accumulated along the path: amounts (k,), each spread
+    evenly over the segment before its point."""
+    total = np.cumsum(amounts)
     lo = np.maximum(arc_length - width / 2, 0.0)
     hi = np.minimum(arc_length + width / 2, arc_length[-1])
-    turned = np.interp(hi, arc_length, total) - np.interp(lo, arc_length, total)
-    return turned / np.maximum(hi - lo, 1e-12)
+    gained = np.interp(hi, arc_length, total) - np.interp(lo, arc_length, total)
+    return gained / np.maximum(hi - lo, 1e-12)
 
 
-def slippage_tendency(kappa_g, kappa_n, tol):
-    """lambda = kappa_g / kappa_n (Fu et al. 2017, eq. 7), NaN where the path bridges."""
-    return kappa_g / stability_curvature(kappa_n, tol) + 0.0  # no -0
+def slippage_tendency(turns, kappa_n, arc_length, width, tol):
+    """lambda = kappa_g / kappa_n (Fu et al. 2017, eq. 7) per point (k,), both averaged
+    over the width (mm) around the point. kappa_g is the angle turned from the
+    parallel-transported tangent per path length (do Carmo 1976, Sec. 4-4), here from
+    the straightest geodesic on the unfolded facets (Polthier & Schmies 1998): the
+    turns (rad), each over the segment before its point. kappa_n (k,) is that of each
+    point's direction, which holds over the segment after it; as
+    `stability_curvature`, with 0 over bridging segments. NaN where the path bridges.
+    With turns of at most mu |kappa_n| per segment, |lambda| <= mu."""
+    steps = np.diff(arc_length, prepend=0.0)
+    over = np.nan_to_num(stability_curvature(kappa_n, tol))  # per segment after
+    kappa_g = window_average(turns, arc_length, width)
+    kappa_n_mean = window_average(np.append(0.0, over[:-1]) * steps, arc_length, width)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lam = kappa_g / np.where(kappa_n_mean < 0, kappa_n_mean, np.nan)
+    return np.where(kappa_n > tol, np.nan, lam) + 0.0  # no -0
+
+
+def smooth_path(points, arc_length, spacing, tolerance, crease):
+    """The path as a smooth curve: parametric smoothing splines (Dierckx 1993, Curve
+    and Surface Fitting with Splines; scipy's splprep) through the points (k, 3) over
+    their arc length (points within 0.05 mm of the last one kept are left out), at an
+    rms distance of about `tolerance` (mm), through the first and the last point. A
+    turn of more than `crease` (degrees) between two steps is a crease of the surface
+    (an edge of the CAD), which is kept: a spline runs up to it and a new one starts.
+    Returns the samples (j, 3) every `spacing` (mm) of arc length, at each crease and
+    at the end, their unit tangents (j, 3) and arc lengths (j,). It leaves the facets,
+    by about the tolerance."""
+    keep = np.append(True, np.diff(arc_length) > 0.05)
+    keep[-1] = True
+    u = arc_length[keep]
+    if len(u) > 2 and u[-1] - u[-2] <= 0.05:  # the end replaces the point before it
+        keep[np.flatnonzero(keep)[-2]] = False
+        u = arc_length[keep]
+    points = points[keep]
+    steps = np.diff(points, axis=0)
+    steps /= np.linalg.norm(steps, axis=1, keepdims=True)
+    cosines = np.einsum("ij,ij->i", steps[1:], steps[:-1])
+    ends = [0, *np.flatnonzero(cosines < np.cos(np.radians(crease))) + 1, len(u) - 1]
+    samples, tangents, at = [points[:1]], [steps[:1]], [u[:1]]
+    for a, b in pairwise(ends):
+        weights = np.ones(b + 1 - a)
+        weights[[0, -1]] = 1e3
+        tck, _ = splprep(
+            points[a : b + 1].T,
+            u=u[a : b + 1],
+            w=weights,
+            k=min(3, b - a),
+            s=(b + 1 - a) * tolerance**2,
+        )
+        piece = np.append(np.arange(u[a], u[b] - spacing / 2, spacing)[1:], u[b])
+        samples.append(np.array(splev(piece, tck)).T)
+        tangents.append(np.array(splev(piece, tck, der=1)).T)
+        at.append(piece)
+        if a == 0:
+            tangents[0] = np.array(splev(u[:1], tck, der=1)).T
+    tangents = np.concatenate(tangents)
+    tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
+    return np.concatenate(samples), tangents, np.concatenate(at)
 
 
 def hold_slippage(slip, k1, k2, d1, tol):
-    """Steering of `trace_path` at a set slippage tendency: turn(face, direction,
-    step), the angle (rad) the path turns by over a step (mm) in a face,
-    kappa_g = lambda kappa_n (Fu et al. 2017, eq. 7); none where it bridges."""
+    """Steering of `trace_path` at a set slippage tendency: the path turns by
+    kappa_g = lambda kappa_n (Fu et al. 2017, eq. 7) over each step, with kappa_n of
+    the step; not where it bridges."""
 
-    def turn(face, direction, step):
+    def turn(point, face, direction, step, previous):
+        face, direction = previous  # kappa_n over the step
         kappa_n = normal_curvature(direction, k1[face], k2[face], d1[face])
         return float(np.nan_to_num(slip * stability_curvature(kappa_n, tol) * step))
 
     return turn
 
 
-def hold_angle(alpha, heading, normals, *spine):
-    """Steering of `trace_path` at a constant winding angle: aim(point, face), the
-    path's direction there (`path_direction`; `spine` as in `spine_tangent`)."""
+def hold_angle(alpha, heading, mesh, spine, curvatures, tol, mu, tow_count, width):
+    """Steering of `trace_path` towards the winding angle, as far as friction allows:
+    the geodesic direction is turned towards the aimed one (`aimed_direction`, with
+    its `mesh` and `spine`) by at most mu |kappa_n| per path length, with kappa_n of
+    the step before, so that |lambda| <= mu (Fu et al. 2017, eq. 7). Where the
+    geodesic direction is flat or concave (kappa_n >= -tol), nothing presses the tow
+    onto the surface: the path runs on as the geodesic. mu is (mandrel-tow, tow-tow):
+    tow-tow on a face with tows (`tow_count`) or entered again more than `width` (mm)
+    of path after leaving it (this notebook's P3 rules).
+    The aimed direction, projected onto each facet in turn, still steps from facet to
+    facet; the path aims at its trend instead: the aimed directions of the last `width` of path, as angles
+    in the frame transported along the path, fitted by a straight line over the arc
+    length and taken at the point (no lag where the aim turns steadily)."""
+    k1, k2, d1 = curvatures
+    current, arc, left, again = None, 0.0, {}, False
+    heading_angle, aims = 0.0, []  # the path's and the aims' angles, transported
 
-    def aim(point, face):
-        tangent = spine_tangent(point[None], *spine)[0]
-        return path_direction(tangent, normals[face], alpha, heading)
+    def turn(point, face, direction, step, previous):
+        nonlocal current, arc, again, heading_angle
+        arc += step
+        if face != current:
+            left[current] = arc
+            current = face
+            again = arc - left.get(face, np.inf) > width
+        aimed = aimed_direction(point, face, mesh, spine, alpha, heading)
+        if aimed is None:
+            return 0.0
+        normal = mesh[3][face]
+        off = np.arctan2(normal @ np.cross(direction, aimed), direction @ aimed)
+        aims.append((arc, heading_angle + off))
+        while arc - aims[0][0] > width:
+            aims.pop(0)
+        s, a = np.array(aims).T
+        trend = np.polyval(np.polyfit(s, a, 1), arc) if np.ptp(s) > 0 else a[-1]
+        kappa_n = normal_curvature(direction, k1[face], k2[face], d1[face])
+        if kappa_n >= -tol:
+            return 0.0
+        friction = mu[1] if tow_count[face] > 0 or again else mu[0]
+        before = normal_curvature(previous[1], *(c[previous[0]] for c in curvatures))
+        limit = friction * max(-before, 0.0) * step * (1 - 1e-9)  # rounding
+        bend = float(np.clip(trend - heading_angle, -limit, limit))
+        heading_angle += bend
+        return bend
 
-    return aim
+    return turn
 
 
 def vertex_fan(vertices, faces, normals, across, face, vertex):
@@ -143,88 +271,46 @@ def vertex_fan(vertices, faces, normals, across, face, vertex):
             return fan
 
 
-def through_vertex(fan, direction, turn, aim):
-    """Face, direction and turn (rad) with which a path that reaches the vertex of the
-    fan in its first face goes on. The straightest geodesic leaves half of the total
-    angle of the facets around the vertex on either side (Polthier & Schmies 1998);
-    the path turns from it by `turn`. With aim(face), it goes in the face whose aimed
-    direction lies in the face, or else along the edge nearest to one; without any
-    aimed direction it turns by pi."""
+def through_vertex(fan, direction, turn):
+    """Face and direction with which a path that reaches the vertex of the fan in
+    its first face goes on. The straightest geodesic leaves half of the total angle
+    of the facets around the vertex on either side (Polthier & Schmies 1998); the
+    path turns from it by `turn` (rad)."""
     total = sum(part[3] for part in fan)
     _, a, m, _ = fan[0]
-    straight = np.arctan2(-direction @ m, -direction @ a) + total / 2
-    if aim is not None:
-        start, options = 0.0, []
-        for g, a, m, angle in fan:
-            w = aim(g)
-            if w is not None:
-                psi = np.arctan2(w @ m, w @ a)
-                x = min(max(psi, 0.0), angle)
-                miss = abs(psi - x)
-                bend = (start + x - straight + total / 2) % total - total / 2
-                options.append((miss if miss > 1e-9 else 0.0, abs(bend), bend, g, x))
-            start += angle
-        if not options:
-            return fan[0][0], -direction, np.pi
-        *_, bend, g, x = min(options)
-        _, a, m, _ = next(part for part in fan if part[0] == g)
-        return g, np.cos(x) * a + np.sin(x) * m, bend
-    rest = (straight + turn) % total
+    rest = (np.arctan2(-direction @ m, -direction @ a) + total / 2 + turn) % total
     for g, a, m, angle in fan:
         if rest <= angle:
             break
         rest -= angle
     x = min(rest, angle)
-    return g, np.cos(x) * a + np.sin(x) * m, turn
+    return g, np.cos(x) * a + np.sin(x) * m
 
 
 def trace_path(
-    vertices,
-    faces,
-    normals,
-    across,
-    nonwind,
-    point,
-    face,
-    direction,
-    length,
-    turn=None,
-    aim=None,
+    vertices, faces, normals, across, nonwind, point, face, direction, length, turn=None
 ):
     """March a path of the given length (mm) from a point inside a face in a unit
     direction in that face: straight to the face's next edge, where the direction is
     rotated about the edge into the next face (its components along and perpendicular
-    to the edge are kept): the straightest geodesic (Polthier & Schmies 1998). One
-    steering, turn(face, direction, step) (rad, counter-clockwise about the normal) or
-    aim(point, face) (the direction), then turns it from there. Where an aimed
-    direction points back over the edge just crossed, the path runs along the edge;
-    where it turns the path by more than 90 deg, or there is none, the path ends.
+    to the edge are kept): the straightest geodesic (Polthier & Schmies 1998). The
+    steering turn(point, face, direction, step, previous) (`hold_slippage`,
+    `hold_angle`) then turns it there by an angle (rad, counter-clockwise about the
+    normal), counted over the step (mm) since the last point, made in the face and
+    direction `previous`; where that turns it back over the edge it
+    crossed, the path goes on in the face it came from.
 
     Returns per point (the start, every crossing, the end) the point (k, 3), the face
     (k,) the path continues on, the direction (k, 3) there and the angle (k,) turned
     from the geodesic (rad), and why the path ended before its length: "surface edge"
-    (an open edge), "non-wind area", TURNS_BACK or None.
+    (an open edge), "non-wind area" or None.
     """
-    if turn is not None and aim is not None:
-        raise ValueError("give turn or aim, not both")
 
-    def steered(p, g, d, bend):
-        """Direction d in face g at p after the steering, and the angle turned (pi
-        where there is no aimed direction)."""
-        if aim is not None:
-            w = aim(p, g)
-            bend = (
-                np.pi if w is None else np.arctan2(normals[g] @ np.cross(d, w), d @ w)
-            )
+    def turned(p, g, d, step):
+        """Direction d in face g at p after the steering, and the angle turned."""
+        previous = path[-1][1:3]  # the face and direction of the step
+        bend = turn(p, g, d, step, previous) if turn is not None else 0.0
         return np.cos(bend) * d + np.sin(bend) * np.cross(normals[g], d), bend
-
-    def turns_back(bend):
-        return aim is not None and abs(bend) > np.pi / 2
-
-    def last(p, f, d, bend):
-        """The path's last point, steered unless that turns it back."""
-        new, bend = steered(p, f, d, bend)
-        return (p, f, d, 0.0) if turns_back(bend) else (p, f, new, bend)
 
     p, f, d = point, face, direction
     path = [(p, f, d, 0.0)]
@@ -240,11 +326,9 @@ def trace_path(
             for k in range(3)
         ]
         k = int(np.argmin(t))
-        bend = turn(f, d, min(t[k], length - s)) if turn is not None else 0.0
-        veer = bend  # kept for a path that ends at this crossing
         if s + t[k] >= length:
             p = p + (length - s) * d
-            path.append(last(p, f, d, bend))
+            path.append((p, f, *turned(p, f, d, length - s)))
             break
         side = np.linalg.norm(edges[k])
         u = edges[k] / side
@@ -259,8 +343,10 @@ def trace_path(
             fan = vertex_fan(vertices, faces, normals, across, f, vertex)
             g = -1
             if fan is not None:
-                at = None if aim is None else lambda face, p=p: aim(p, face)
-                g, new, bend = through_vertex(fan, d, bend, at)
+                g, new = through_vertex(fan, d, 0.0)
+                if not nonwind[g]:
+                    bend = turned(p, g, new, step)[1]
+                    g, new = through_vertex(fan, d, bend)
                 j = list(faces[g]).index(vertex)
                 entered = (j, (j + 2) % 3)
         else:
@@ -269,24 +355,15 @@ def trace_path(
                 out = outward[k] / side
                 inward = np.cross(normals[g], -u)  # u is reversed in the next face
                 new = (d @ u) * u + (d @ out) * inward
-                new, bend = steered(p, g, new / np.linalg.norm(new), bend)
+                new, bend = turned(p, g, new / np.linalg.norm(new), step)
                 entered = (list(faces[g]).index(faces[f][(k + 1) % 3]),)
                 back = new @ inward
-                if back < 0 and aim is not None:  # along the edge
-                    along = np.copysign(1.0, new @ u) * u
-                    bend += np.arctan2(normals[g] @ np.cross(new, along), new @ along)
-                    new = along
-                elif back < 0:  # turned back into the face it came from
+                if back < 0:  # turned back into the face it came from
                     g, entered = f, (k,)
                     new = (new @ u) * u + back * out
-        if g < 0:
-            ended = "surface edge"
-        elif nonwind[g]:
-            ended = "non-wind area"
-        elif turns_back(bend):
-            ended = TURNS_BACK
-        if ended is not None:
-            path.append(last(p, f, d, veer))
+        if g < 0 or nonwind[g]:
+            ended = "surface edge" if g < 0 else "non-wind area"
+            path.append((p, f, d, 0.0))
             break
         f, d = g, new / np.linalg.norm(new)
         path.append((p, f, d, bend))
@@ -302,12 +379,15 @@ def trace_path(
 
 @dataclass
 class TowPath:
-    """A path on the winding surface: the start, every edge crossing and the end
-    (where it failed, if it did)."""
+    """A path on the winding surface, smooth, sampled every SPACING from the start to
+    the end (where it failed, if it did). lambda, mu and the flags are those of the
+    path as marched across the facets: a sample flags if the marched path does
+    within half a spacing of it."""
 
-    points: np.ndarray  # (k, 3) mm
+    points: np.ndarray  # (k, 3) mm, every SPACING, off the facets by < 0.1 mm
+    tangents: np.ndarray  # (k, 3) unit
     normals: np.ndarray  # (k, 3) unit, interpolated from the vertex normals
-    faces: np.ndarray  # (k,) the face the path continues on
+    faces: np.ndarray  # (k,) the nearest face
     arc_length: np.ndarray  # (k,) mm from the start
     alpha: np.ndarray  # (k,) winding angle, deg in (-90, 90] (P2's convention)
     lam: np.ndarray  # (k,) slippage tendency lambda, NaN where the path bridges
@@ -353,11 +433,11 @@ def march(
     It starts at the point of the surface nearest to `start` (STEP frame, mm), at the
     winding angle |alpha| in [0, 90] (deg) towards +axis (`heading` +1) or -axis (-1),
     the body angle decreasing, and runs `length` (mm); where it reaches an open edge
-    or the non-wind area, or turns back at angle priority, it ends early, as failed. ValueError for a start point more
+    or the non-wind area it ends early, as failed. ValueError for a start point more
     than MAX_SNAP off the surface or in the non-wind area.
     `priority`: "geodesic" (the straightest geodesic) or "angle" (alpha is held to the
-    spine); `slip` sets the slippage tendency lambda instead. `mu`: the friction
-    coefficients mandrel-tow and tow-tow.
+    spine as far as friction allows, see `hold_angle`); `slip` sets the slippage
+    tendency lambda instead. `mu`: the friction coefficients mandrel-tow and tow-tow.
     """
     if not 0 <= alpha <= 90:
         raise ValueError(f"alpha must be within 0 to 90 deg, not {alpha:g}")
@@ -380,21 +460,36 @@ def march(
     if s.nonwind[starts[0][1]]:
         raise ValueError("the start point is in the non-wind area")
     spine = s.axis_point, s.axis_dir, s.spine_stations, s.spine_tangents
-    start_aim = hold_angle(alpha, heading, s.face_normals, *spine)
+
+    mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
+
+    def aim(point, face):
+        return aimed_direction(point, face, mesh, spine, alpha, heading)
+
     # At a vertex or on an edge, the first face there that the path runs into.
-    inward = (x for x in starts if _runs_into(s, *x, start_aim(*x)))
+    inward = (x for x in starts if _runs_into(s, *x, aim(*x)))
     point, face = next(inward, starts[0])
-    direction = start_aim(point, face)
+    direction = aim(point, face)
     if direction is None:
         raise ValueError("the surface is perpendicular to the spine at the start point")
     # As in P2: next to a surface edge the curvature of the nearest interior face.
     source = nearest_interior(s.vertices, s.faces, s.surface_edges, EDGE_MARGIN)
     curvatures = s.k1[source], s.k2[source], s.d1[source]
-    turn = aim = None
+    turn = None
     if slip is not None:
         turn = hold_slippage(slip, *curvatures, FLATNESS_TOL)
     elif priority == "angle":
-        aim = start_aim
+        turn = hold_angle(
+            alpha,
+            heading,
+            mesh,
+            spine,
+            curvatures,
+            FLATNESS_TOL,
+            mu,
+            s.tow_count,
+            TOW_WIDTH,
+        )
     points, faces, directions, turns, failure = trace_path(
         s.vertices,
         s.faces,
@@ -406,30 +501,59 @@ def march(
         direction,
         length,
         turn,
-        aim,
     )
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
-    _, normals = closest_points(s.vertices, s.faces, s.vertex_normals, points, scene)
-    tangents = spine_tangent(points, *spine)
     arc_length = np.concatenate([[0.0], np.cumsum(steps)])
     kappa_n = normal_curvature(directions, *(c[faces] for c in curvatures))
-    kappa_g = geodesic_curvature(turns, arc_length, TOW_WIDTH)
-    lam = slippage_tendency(kappa_g, kappa_n, FLATNESS_TOL)
+    lam = slippage_tendency(turns, kappa_n, arc_length, TOW_WIDTH, FLATNESS_TOL)
     tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length)
     friction = np.where(tow_tow, mu[1], mu[0])
+    marched = arc_length, lam, friction, np.abs(lam) > friction, np.isnan(lam)
+    if arc_length[-1] > 0.1:
+        points, tangents, arc_length = smooth_path(
+            points, arc_length, SPACING, SMOOTHING, CREASE
+        )
+    else:  # too short to smooth
+        tangents = directions
+    lam, friction, slips, bridges = _resample(arc_length, *marched)
+    nearest = scene.compute_closest_points(points.astype(np.float32))
+    faces = nearest["primitive_ids"].numpy().astype(np.int64)
+    _, normals = closest_points(s.vertices, s.faces, s.vertex_normals, points, scene)
+    along = tangents - np.sum(tangents * normals, axis=1)[:, None] * normals
+    along /= np.linalg.norm(along, axis=1, keepdims=True)
     return TowPath(
         points=points,
+        tangents=tangents,
         normals=normals,
         faces=faces,
         arc_length=arc_length,
-        alpha=winding_angle(directions, tangents, s.face_normals[faces]),
+        alpha=winding_angle(along, spine_tangent(points, *spine), normals),
         lam=lam,
         mu=friction,
-        slips=np.abs(lam) > friction,
-        bridges=np.isnan(lam),
+        slips=slips,
+        bridges=bridges,
         snap_distance=snap_distance,
         failure=failure,
     )
+
+
+def _resample(samples, arc_length, lam, mu, slips, bridges):
+    """lambda, mu and the flags of the marched path (at arc_length) at the samples
+    (arc lengths): lambda interpolated, mu of the nearest marched point, a flag if
+    the marched path has it within half a spacing of the sample (or at the nearest
+    point); lambda NaN where the sample bridges."""
+    edges = (samples[1:] + samples[:-1]) / 2
+    lo = np.searchsorted(arc_length, np.append(-np.inf, edges), side="left")
+    hi = np.searchsorted(arc_length, np.append(edges, np.inf), side="right")
+    nearest = np.abs(arc_length[None] - samples[:, None]).argmin(axis=1)
+    within = [
+        np.r_[a:b] if b > a else np.array([i]) for a, b, i in zip(lo, hi, nearest)
+    ]
+    slips = np.array([slips[w].any() for w in within])
+    bridges = np.array([bridges[w].any() for w in within])
+    ok = ~np.isnan(lam)
+    lam = np.interp(samples, arc_length[ok], lam[ok]) if ok.any() else samples * np.nan
+    return np.where(bridges, np.nan, lam), mu[nearest], slips, bridges
 
 
 def _entered_again(faces, arc_length):

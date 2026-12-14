@@ -87,16 +87,20 @@ def add_tows(viewer, files, width=TOW_WIDTH):
     return viewer.tows
 
 
-def _add_tow(viewer, name, points, normals, width, scalars=None, **style):
+def _add_tow(
+    viewer, name, points, normals, width, scalars=None, tangents=None, **style
+):
     """One tow as a ribbon layer, its points appended to the viewer's steps; `style`
     for `add_mesh`, with `scalars` per point of the tow."""
-    mesh = tow_ribbon(points, normals, width)
+    mesh = tow_ribbon(points, normals, width, tangents)
     if scalars is None:
         style.setdefault("color", TOW_COLOURS[len(viewer.tows) % len(TOW_COLOURS)])
     else:
         mesh.point_data["scalars"] = np.repeat(scalars, 3)  # across the ribbon
         style["scalars"] = "scalars"
-    actor = viewer.plotter.add_mesh(mesh, smooth_shading=False, **style)
+    # Smooth shading from the ribbon's own normals: smooth_shading=True would draw a
+    # copy of the mesh, which the stepper's faces would not reach.
+    actor = viewer.plotter.add_mesh(mesh, interpolation="gouraud", **style)
     viewer.in_front(actor, 3)
     while name in viewer.layers:
         name += "'"
@@ -120,15 +124,19 @@ def _tow_label(viewer, i):
     )
 
 
-def tow_ribbon(points, normals, width):
+def tow_ribbon(points, normals, width, tangents=None):
     """Ribbon (PolyData of quads) along `points` (n, 3) with unit surface
     `normals`: three vertices per point (left edge, centre, right edge) across the
     path in the tangent plane, `width` (mm) apart edge to edge; two quads per
-    segment, in path order (segment j -> cells 2j, 2j + 1)."""
+    segment, in path order (segment j -> cells 2j, 2j + 1); the surface normals as
+    its point normals, for smooth shading. The path's `tangents` (n, 3), or else the
+    differences of the points."""
     points = np.asarray(points, dtype=float)
     normals = np.asarray(normals, dtype=float)
     n = len(points)
-    if n < 2:
+    if tangents is not None:
+        tangent = np.array(tangents, dtype=float)
+    elif n < 2:
         tangent = np.zeros_like(points)
     else:
         tangent = np.gradient(points, axis=0)
@@ -146,7 +154,9 @@ def tow_ribbon(points, normals, width):
         ],
         axis=1,
     ).reshape(-1, 5)
-    return pv.PolyData(vertices, quads.ravel())
+    ribbon = pv.PolyData(vertices, quads.ravel())
+    ribbon.point_data.active_normals = np.repeat(normals, 3, axis=0)
+    return ribbon
 
 
 # P3 path ------------------------------------------------------------------------
@@ -156,8 +166,8 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
     """A path of the path engine (engine.TowPath) as the layer `name`, appended to
     `viewer.tows`: a ribbon of `width` (mm) coloured by |lambda|/mu from 0 to 1
     (SLIP_COLOUR above, BRIDGE_COLOUR where it bridges), its bridging points as
-    markers and a cross at the end of a failed path; the steps run along its points.
-    Its summary joins the "path summary" panel, switchable with the surface summary."""
+    markers and a cross at the end of a failed path; the steps run along its points,
+    each showing the path up to its point (without a program). Its summary joins the "path summary" panel, switchable with the surface summary."""
     p = viewer.plotter
     tow = _add_tow(
         viewer,
@@ -166,6 +176,7 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
         path.normals,
         width,
         path.ratio,
+        path.tangents,
         clim=(0.0, 1.0),
         cmap=RATIO_CMAP,
         above_color=SLIP_COLOUR,
@@ -181,26 +192,33 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
             "nan_annotation": True,
         },
     )
+    bridging = np.flatnonzero(path.bridges)
+    dots = pv.PolyData(path.points[bridging])
+    cross = _cross(path.points[-1], path.normals[-1])
     markers = []
-    if path.bridges.any():
+    if len(bridging):
         markers.append(
             p.add_mesh(
-                pv.PolyData(path.points[path.bridges]),
-                color=BRIDGE_COLOUR,
-                point_size=9,
-                render_points_as_spheres=True,
+                dots, color=BRIDGE_COLOUR, point_size=9, render_points_as_spheres=True
             )
         )
     if path.failure is not None:
         markers.append(
             p.add_mesh(
-                _cross(path.points[-1], path.normals[-1]),
-                color=SLIP_COLOUR,
-                line_width=5,
-                render_lines_as_tubes=True,
+                cross, color=SLIP_COLOUR, line_width=5, render_lines_as_tubes=True
             )
         )
     viewer.extend_layer(tow.name, markers)
+    if viewer.playback is None:
+        all_dots, all_lines = dots.verts.copy(), cross.lines.copy()
+
+        def show_up_to(i):
+            """The markers of the path up to global step i."""
+            last = i - tow.offset
+            dots.verts = all_dots[: 2 * np.searchsorted(bridging, last, side="right")]
+            cross.lines = all_lines if last >= len(path.points) - 1 else all_lines[:0]
+
+        viewer.add_stepper(show_up_to)
     _path_summary(viewer, f"{tow.name}: {path.summary()}")
     viewer.step(viewer.n_steps - 1)
     return tow

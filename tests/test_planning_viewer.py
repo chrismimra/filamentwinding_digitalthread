@@ -326,6 +326,28 @@ def test_path_is_coloured_by_its_slippage_and_its_summary_shown():
     v.plotter.close()
 
 
+def test_path_grows_with_the_slider():
+    s = surface("cylinder", None, 5.0)
+    path = march(s, [50.0, 380.0, 0.0], 45, 1, 100.0)  # fails at the open end
+    path.lam[[3, 10]], path.bridges[[3, 10]] = np.nan, True
+    v = Viewer(s, off_screen=True)
+    add_path(v, march(s, [50.0, 100.0, 0.0], 45, 1, 50.0), name="first")
+    add_path(v, path)
+    first, n = v.tows[0], len(path.points)
+    ribbon, dots, cross = (_data(a) for a in v.layers["path"].actors)
+    for i, shown, dot, lines in ((0, 0, 0, 0), (5, 5, 1, 0), (n - 2, n - 2, 2, 0)):
+        v.step(v.tows[1].offset + i)
+        assert ribbon.n_cells == 2 * shown and first.mesh.n_cells == 2 * (
+            len(first.points) - 1
+        )
+        assert dots.n_verts == dot and cross.n_lines == lines
+    v.step(v.n_steps - 1)
+    assert ribbon.n_cells == 2 * (n - 1) and dots.n_verts == 2 and cross.n_lines == 2
+    v.step(2)  # in the first path: the second one not yet laid
+    assert ribbon.n_cells == 0 and dots.n_verts == 0 and cross.n_lines == 0
+    v.plotter.close()
+
+
 def test_failed_path_shows_a_cross_at_its_end_and_the_reason():
     s = surface("cylinder", None, 5.0)
     failed = march(s, [50.0, 380.0, 0.0], 45, 1, 100.0)

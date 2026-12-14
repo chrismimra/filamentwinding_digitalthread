@@ -341,7 +341,7 @@ class Viewer:
         s, p = self.surface, self.plotter
         self.add_layer(
             "winding surface",
-            p.add_mesh(self.mesh, color="lightgrey", opacity=0.6, smooth_shading=False),
+            p.add_mesh(self.mesh, color="lightgrey", opacity=0.6, smooth_shading=True),
         )
         nonwind = self.mesh.extract_cells(np.flatnonzero(s.nonwind))
         if nonwind.n_cells:
