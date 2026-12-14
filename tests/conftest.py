@@ -3,6 +3,11 @@ import os
 # Tests run without a display; set before anything imports matplotlib.
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # Qt without a window
+# Parallel workers (pytest-xdist, tools/ci.py): one thread each for the numeric
+# libraries, so that the workers do not oversubscribe the cores.
+if "PYTEST_XDIST_WORKER" in os.environ:
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(name, "1")
 
 from pathlib import Path
 

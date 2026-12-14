@@ -10,7 +10,12 @@ import sys
 STEPS = [
     ("format", ["ruff", "format", "--check", "."]),
     ("lint", ["ruff", "check", "."]),
-    ("tests", ["pytest", "-q"]),
+    # In parallel (pytest-xdist): each test file in one worker, so that a file's
+    # shared surfaces are built once; more than 8 workers only compete for the cores.
+    (
+        "tests",
+        ["pytest", "-q", "-n", "auto", "--maxprocesses", "8", "--dist", "loadfile"],
+    ),
 ]
 
 

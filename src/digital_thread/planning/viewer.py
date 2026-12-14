@@ -11,7 +11,8 @@ Every slice adds its results through the public API (`add_layer`, `extend_layer`
 `in_front`); the layers of the slices so far are in `viewer_layers`: tow files
 (`add_tows`), a KUKA program (`add_program`) and the P2 mandrel analysis
 (`add_analysis`), which `Viewer(surface, tows=..., program=..., analysis=...)` calls,
-and P3 paths (`add_path`, called on the viewer).
+and P3 paths (`add_path`) and P7 machine paths (`add_machine_path`), called on
+the viewer.
 
 Window from the command line:
     python -m digital_thread.planning.viewer <mandrel> --axis X Y Z DX DY DZ
@@ -40,6 +41,7 @@ from digital_thread.planning.surface import TOW_WIDTH, Surface, build_surface
 CHECKBOX_SIZE = 20  # px
 CHECKBOX_GAP = 6  # px between rows
 INFO_WIDTH = 80  # characters per line of the text panel
+SPINE_COLOUR = "deepskyblue"  # stations; distinct from the path's slip red
 CURVATURE_CMAP = "coolwarm"  # concave positive: red concave, blue convex
 # The one colour bar slot of the colour layers (one shown at a time).
 SCALAR_BAR = {"position_x": 0.3, "position_y": 0.02, "width": 0.4}
@@ -93,7 +95,7 @@ class Viewer:
         off_screen=None,
     ):
         self.surface = surface
-        self.machine = cell.machine(machine)
+        self.machine = cell.as_machine(machine)
         self.e1 = 0.0  # deg, the mandrel's current E1
         self.matrix = self.machine.transform(surface.axis_point, surface.axis_dir)
         self._mandrel_actors = []  # drawn through self.matrix
@@ -312,7 +314,7 @@ class Viewer:
 
     def set_machine(self, machine):
         """Place the mandrel by another Machine (or `machine.json` path)."""
-        self.machine = cell.machine(machine)
+        self.machine = cell.as_machine(machine)
         self.turn(self.e1)
         self.plotter.render()
 
@@ -369,7 +371,7 @@ class Viewer:
                 ),
                 p.add_mesh(
                     stations,
-                    color="crimson",
+                    color=SPINE_COLOUR,
                     point_size=6,
                     render_points_as_spheres=True,
                 ),

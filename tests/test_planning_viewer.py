@@ -1,4 +1,7 @@
-"""P8a viewer (notebook 02): the P1 surface layers, offscreen."""
+"""P8a viewer (notebook 02), off screen: the P1 surface layers, the P2 analysis,
+P3 paths, P8a programs and tows in the cell frame, and P7 machine paths."""
+
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -10,10 +13,14 @@ from test_notebook_reference import PLANNING, notebook_cell
 from digital_thread import dataset
 from digital_thread.planning import Surface, analyse, march
 from digital_thread.planning import viewer as viewer_module
-from digital_thread.planning.cell import Machine
+from digital_thread.planning.cell import Machine, machine_path
 from digital_thread.planning.kuka import parse_krl
 from digital_thread.planning.viewer import Viewer
-from digital_thread.planning.viewer_layers import add_path
+from digital_thread.planning.viewer_layers import (
+    SLIP_COLOUR,
+    add_machine_path,
+    add_path,
+)
 
 P1_LAYERS = {
     "winding surface",
@@ -184,12 +191,12 @@ def test_command_line_takes_tow_files(tmp_path):
 
 # KUKA program in the cell frame -------------------------------------------------
 
-# Rows (X, Y, Z, A, B, C, E1, E2) of a short hoop on the cylinder: the TCP 30 mm
-# off the surface at +X, E1 decreasing by 100 deg per move.
+# Rows (X, Y, Z, A, B, C, E1, E2) of a short hoop on the cylinder, like the example:
+# the TCP 30 mm off the surface at -X, E1 decreasing by 100 deg per move.
 HOOP = [
-    [80, 100, 0, 0, 0, 0, 0, 0],
-    [80, 112, 0, 0, 0, 0, -100, 0],
-    [80, 124, 3, 0, 0, 0, -200, 0],
+    [-80, 100, 0, 0, 0, 0, 0, 0],
+    [-80, 112, 0, 0, 0, 0, -100, 0],
+    [-80, 124, 3, 0, 0, 0, -200, 0],
 ]
 
 
@@ -223,20 +230,30 @@ def test_stepping_moves_the_tcp_to_the_parsed_position(program_view):
     assert "Layer_1" in v.step_text.GetText(2)
 
 
+def test_example_like_program_faces_the_mandrel_to_its_tcp_on_minus_x(program_view):
+    v = program_view
+    v.step(0)  # E1 = 0: body angle 0 (the E1 offset) faces the roller, at -X
+    assert v.playback.tcp.points[0, 0] < 0
+    point = np.array([50.0, 100.0, 0.0])  # body angle 0 on the cylinder
+    np.testing.assert_allclose(_mandrel_point(v, point), [-50, 100, 0], atol=1e-9)
+
+
+def _cell_angle(point):
+    """Angle (deg) of a BASE 1 point counter-clockwise about +Y from -X."""
+    return np.degrees(np.arctan2(point[2], -point[0]))
+
+
 def test_mandrel_turns_with_e1_and_the_e1_offset(program_view):
     v = program_view
     point = np.array([50.0, 100.0, 0.0])  # body angle 0 on the cylinder
-    v.step(0)  # E1 = 0: body angle 0 faces +X
-    np.testing.assert_allclose(_mandrel_point(v, point), point, atol=1e-9)
+    v.step(0)  # E1 = 0
     v.set_machine(Machine(e1_offset=30.0))
     turned = _mandrel_point(v, point)
-    angle = np.degrees(np.arctan2(-turned[2], turned[0]))  # CCW about +Y from +X
-    assert angle == pytest.approx(-30.0)
+    assert _cell_angle(turned) == pytest.approx(-30.0)
     assert turned[1] == pytest.approx(100.0)
     i = np.flatnonzero(v.playback.program_step == 1)[-1]  # E1 = -100: CCW by 100 deg
     v.step(i)
-    turned = _mandrel_point(v, point)
-    assert np.degrees(np.arctan2(-turned[2], turned[0])) == pytest.approx(70.0)
+    assert _cell_angle(_mandrel_point(v, point)) == pytest.approx(70.0)
     tcp = np.asarray(v.layers["TCP"].actors[1].user_matrix)
     np.testing.assert_array_equal(tcp, np.eye(4))  # the TCP stays in BASE 1
 
@@ -384,7 +401,8 @@ def dimple():
 @pytest.fixture
 def analysis_view(dimple):
     s, analysis = dimple
-    v = Viewer(s, analysis=analysis, off_screen=True)
+    # The eye on +X: at E1 = 0 the STEP frame is BASE 1.
+    v = Viewer(s, analysis=analysis, machine=Machine(eye_side=1), off_screen=True)
     yield v
     v.plotter.close()
 
@@ -420,7 +438,7 @@ def test_analysis_colour_layers_share_the_colour_slot(analysis_view):
 def test_analysis_layers_turn_with_the_mandrel(analysis_view):
     v = analysis_view
     label = v.analysis.labels.points[0].copy()
-    v.set_machine(Machine(e1_offset=30.0))
+    v.set_machine(Machine(e1_offset=30.0, eye_side=1))
     for name in ("windability", "admissible alpha width"):
         matrix = np.asarray(v.layers[name].actors[0].user_matrix)
         np.testing.assert_array_equal(matrix, v.matrix)
@@ -464,3 +482,61 @@ def test_p2_usage_cell_runs_on_the_dimple_off_screen(tmp_path, monkeypatch, caps
     assert out.count("Mandrel analysis of") == 1
     assert out.count("missing.step not found: analysis skipped") == 2
     assert len(nb["analysis"].regions) == 1 and not nb["analysis"].regions[0].bend
+
+
+# P7 machine path ------------------------------------------------------------------
+
+
+def test_spine_colour_differs_from_the_slip_colour(view):
+    _, v = view
+    slip = np.array(pv.Color(SLIP_COLOUR).float_rgb)
+    for actor in v.layers["spine"].actors:
+        assert np.linalg.norm(np.array(actor.prop.color.float_rgb) - slip) > 0.5
+
+
+def test_machine_path_plays_with_the_roller_the_free_fibre_and_the_growing_path():
+    s = surface("cylinder", None, 5.0)
+    path = march(s, [50.0, 100.0, 0.0], 70, 1, 250.0)
+    mp = machine_path(path, s)
+    v = Viewer(s, off_screen=True)
+    add_machine_path(v, mp)
+    assert {"machine path", "roller", "machine flags", "TCP"} <= set(v.layers)
+    assert v.machine.e1_offset == mp.start_body_angle
+    ribbon, fibre = (_data(a) for a in v.layers["machine path"].actors)
+    roller = _data(v.layers["roller"].actors[0])
+    seen = []
+    for i in (0, v.n_steps // 2, v.n_steps - 1):
+        v.step(i)
+        k = v.playback.program_step[i]
+        seen.append((ribbon.n_cells, fibre.points.copy(), roller.points.copy()))
+        np.testing.assert_allclose(roller.points.mean(axis=0), v.playback.tcp.points[0])
+        length = np.linalg.norm(np.diff(roller.points, axis=0))
+        assert length == pytest.approx(Machine().roller_length)
+        if i == v.n_steps - 1:
+            assert k == len(mp.lines) - 1
+            np.testing.assert_allclose(fibre.points[0], path.points[-1], atol=1e-9)
+            leave = np.linalg.norm(np.diff(fibre.points, axis=0))
+            assert leave == pytest.approx(mp.free_fibre_length[-1])
+            axis = np.diff(roller.points, axis=0)[0] / length
+            wanted = mp.roller_axes(mp.yaw, mp.e2)[-1]
+            np.testing.assert_allclose(axis, wanted, atol=1e-12)
+    assert seen[0][0] == 0 < seen[1][0] < seen[2][0] == 2 * (len(path.points) - 1)
+    for a, b in pairwise(seen):
+        assert not np.allclose(a[1], b[1]) and not np.allclose(a[2], b[2])
+    text = v.layers["path summary"].actors[0].GetText(3)
+    assert "machine path: Machine path" in text and "free fibre" in text
+    v.plotter.close()
+
+
+def test_machine_path_flags_show_on_the_part():
+    s = surface("cylinder", None, 5.0)
+    # 26 mm of contact offset leave the hoop's free fibre shorter than the roller.
+    mp = machine_path(
+        march(s, [50.0, 100.0, 0.0], 90, 1, 200.0), s, Machine(contact_offset=26)
+    )
+    v = Viewer(s, off_screen=True)
+    add_machine_path(v, mp)
+    markers = [_data(a) for a in v.layers["machine flags"].actors]
+    assert len(markers) == 1  # collision; the speed is not checked
+    np.testing.assert_allclose(markers[0].points, mp.path.points[mp.lines], atol=1e-4)
+    v.plotter.close()

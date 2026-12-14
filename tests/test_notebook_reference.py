@@ -21,7 +21,15 @@ from digital_thread import (
     touch_down,
     tow_matching,
 )
-from digital_thread.planning import analysis, buildup, curvature, engine, spine
+from digital_thread.geometry import mesh_scene
+from digital_thread.planning import (
+    analysis,
+    buildup,
+    curvature,
+    engine,
+    spine,
+)
+from digital_thread.planning import cell as cell_module
 from digital_thread.planning.cell import cell_transform
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "01_DigitalThreadNotebook.ipynb"
@@ -430,10 +438,71 @@ def test_cell_frame_matches_notebook():
     ]
     for point, direction in axes:
         for flip in (False, True):
-            for sign in (-1, 1):
-                args = (point, direction, 120.0, flip, 37.0, sign, -1234.5)
+            for sign, eye in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                args = (point, direction, 120.0, flip, 37.0, sign, eye, -1234.5)
                 ours = cell_transform(*args)
                 np.testing.assert_array_equal(ours, nb["cell_transform"](*args))
                 rotation = ours[:3, :3]
                 np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
                 assert np.linalg.det(rotation) == pytest.approx(1.0)
+
+
+def test_machine_path_matches_notebook():
+    nb = notebook_cell("# Machine path:", PLANNING)
+    rng = np.random.default_rng(23)
+    vertices, faces = ref.load("torus").mesh()
+    # Samples on the torus with random tangents and normals.
+    k = 60
+    points = vertices[rng.choice(len(vertices), k)]
+    normals = rng.normal(size=(k, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    tangents = np.cross(normals, rng.normal(size=(k, 3))) + 0.1 * normals
+    axis = np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03])
+    arc = np.cumsum(rng.uniform(1.5, 2.5, k)) - 2.0
+    scene = mesh_scene(vertices, faces)
+    directions, noise = rng.normal(size=(k, 3)), rng.normal(0, 1, (k, 3))
+    results = []
+    for get in (cell_module.__dict__, nb):
+        fibre, sides, base = get["roller_pose"](points, tangents, normals, 25.0, 1)
+        over = get["roller_pose"](points, tangents, normals, 25.0, -1)
+        length, solved = get["free_fibre_length"](scene, base, fibre, 50.0)
+        tcp = base + length[:, None] * fibre
+        facing = get["facing_direction"](vertices, faces, scene, tcp)
+        rho = get["axis_distance"](tcp, axis[0], axis[1] / np.linalg.norm(axis[1]))
+        e1, start = get["mandrel_angle"](tcp, *axis, -1, -1, False, 0.0)
+        raised = get["mandrel_angle"](tcp, *axis, 1, 1, True, 15.0)
+        heads = [get["head_angles"](directions, facing, eye, 20.0) for eye in (-1, 1)]
+        rollers = [get["roller_axis"](*h[1::-1], eye) for h, eye in zip(heads, (-1, 1))]
+        tcp_cell = tcp + noise
+        lines = get["join_lines"](tcp_cell, e1, arc, rho, 3.0)
+        deviation = get["move_deviation"](
+            lambda e, start=start: cell_transform(*axis, 0, False, start, -1, -1, e),
+            tcp_cell,
+            e1,
+            lines,
+            tcp,
+            sides,
+            4,
+        )
+        speed = [
+            get["mandrel_speed"](tcp_cell, e1, 0.01, 50.0, m) for m in (None, 60.0)
+        ]
+        near = get["roller_distance"](scene, tcp, sides, 40.0)
+        hits = get["free_fibre_hits"](scene, points, fibre, normals, length)
+        results.append(
+            (fibre, sides, base, *over, length, solved, facing, rho, e1, start)
+            + (*raised, *heads[0], *heads[1], *rollers, lines, *deviation, *speed)
+            + (near, hits)
+        )
+    assert results[0][7].any() and len(results[0][-7]) > 2  # solved, joined
+    for a, b in zip(*results, strict=True):
+        np.testing.assert_array_equal(a, b)
+    names = (
+        "S_MAX",
+        "S_STEP",
+        "ROLLER_POINTS",
+        "FIBRE_START",
+        "FIBRE_LIFT",
+        "PICK_TOL",
+    )
+    assert [getattr(cell_module, n) for n in names] == [nb[n] for n in names]

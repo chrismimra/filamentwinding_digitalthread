@@ -19,6 +19,8 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
 - `add_path` (P3): a path of the path engine as a ribbon of tow width coloured by
   |lambda|/mu, with its bridging points, the end of a failed path and its summary;
   the slider steps along its points like those of a tow file.
+- `add_machine_path` (P7): a machine path played like a program, with the roller,
+  the free fibre to the touch-down point, the path laid up to it and the flags.
 """
 
 from dataclasses import dataclass
@@ -381,3 +383,94 @@ def add_analysis(viewer, analysis):
     viewer.analysis = AnalysisView(analysis, labels, info)
     p.render()
     return viewer.analysis
+
+
+# P7 machine path ------------------------------------------------------------------
+
+# Flags of the machine path, at the touch-down points of the flagged lines.
+FLAG_COLOURS = {"collision": "red", "speed limit": "darkorange", "yaw limit": "purple"}
+ROLLER_COLOUR, FIBRE_COLOUR = "dimgrey", "black"
+
+
+def add_machine_path(viewer, machine_path):
+    """A P7 MachinePath played by the viewer's slider: the mandrel placed by its
+    machine (turned to E1 from the start body angle), the TCP with its trail
+    (`add_program`), the "roller" as a bar of the roller length along its axis
+    (BASE 1), the free fibre from the touch-down point to where it leaves the roller
+    and the path as a tow-wide ribbon up to the touch-down point (layer "machine
+    path", turning with the mandrel), the flagged lines' touch-down points ("machine
+    flags", coloured by FLAG_COLOURS) and the summary in the "path summary" panel.
+    The touch-down point of a sub-step is the path sample at its fraction of the
+    move. Returns the Playback."""
+    mp, p, name = machine_path, viewer.plotter, "machine path"
+    path, n = mp.path, len(mp.lines)
+    viewer.set_machine(mp.machine)
+    program = kuka.Program(mp.positions(), [name] * n, np.arange(1, n + 1), [])
+    playback = add_program(viewer, program)
+    # Path sample (fractional) of each sub-step.
+    k = playback.program_step
+    counts = np.bincount(k, minlength=n)
+    rank = np.arange(len(k)) - (np.cumsum(counts) - counts)[k] + 1
+    before = mp.lines[np.maximum(k - 1, 0)]
+    sample = np.where(k == 0, 0.0, before + rank / counts[k] * (mp.lines[k] - before))
+    index = np.arange(len(path.points))
+
+    def at(values):
+        return np.column_stack([np.interp(sample, index, v) for v in values.T])
+
+    touch = at(path.points)
+    direction = at(mp.fibre)
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    leave = touch + at(mp.free_fibre_length[:, None]) * direction
+    a, e2 = (playback.positions[:, kuka.AXES.index(x)] for x in ["A", "E2"])
+    half = mp.machine.roller_length / 2 * mp.roller_axes(a, e2)
+    tcp = playback.positions[:, :3]
+
+    ribbon = tow_ribbon(path.points, path.normals, TOW_WIDTH, path.tangents)
+    all_faces = ribbon.faces.copy()
+    fibre = pv.PolyData(np.stack([touch[-1], leave[-1]]), lines=[2, 0, 1])
+    roller = pv.PolyData(
+        np.stack([tcp[-1] - half[-1], tcp[-1] + half[-1]]), lines=[2, 0, 1]
+    )
+    viewer.add_layer(
+        name,
+        [
+            p.add_mesh(ribbon, color=TOW_COLOURS[len(viewer.tows) % len(TOW_COLOURS)]),
+            p.add_mesh(fibre, color=FIBRE_COLOUR, line_width=3),
+        ],
+    )
+    viewer.add_layer(
+        "roller",
+        p.add_mesh(
+            roller, color=ROLLER_COLOUR, line_width=12, render_lines_as_tubes=True
+        ),
+        frame="cell",
+    )
+    flags = {
+        "collision": mp.collision,
+        "speed limit": mp.speed_limit,
+        "yaw limit": mp.yaw_limit,
+    }
+    markers = [
+        p.add_mesh(
+            pv.PolyData(path.points[mp.lines[mask]]),
+            color=FLAG_COLOURS[kind],
+            point_size=10,
+            render_points_as_spheres=True,
+        )
+        for kind, mask in flags.items()
+        if mask.any()
+    ]
+    viewer.add_layer("machine flags", markers)
+
+    def show(i):
+        """Sub-step i: the path up to its touch-down point, the fibre, the roller."""
+        laid = int(np.floor(sample[i]))  # path segments laid
+        ribbon.faces = all_faces[: 2 * 5 * laid]  # two quads (4, a, b, c, d) each
+        fibre.points = np.stack([touch[i], leave[i]])
+        roller.points = np.stack([tcp[i] - half[i], tcp[i] + half[i]])
+
+    viewer.add_stepper(show)
+    _path_summary(viewer, f"{name}: {mp.summary()}")
+    viewer.step(viewer.n_steps - 1)
+    return playback
