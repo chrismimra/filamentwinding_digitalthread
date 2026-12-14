@@ -299,11 +299,8 @@ def test_program_round_trip(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def banana2():
-    pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
-    from test_planning_surface_step import banana2
-
-    s = banana2()
+def banana2(banana2_surface):
+    s = banana2_surface
     return s, march(s, [0.0, 50.0, 20.0], 45, 1, 800.0)
 
 
@@ -324,3 +321,37 @@ def test_banana2_moves_stay_within_the_chord_tolerance(banana2):
     tcp, touch_down = mp.deviation()
     assert tcp.max() <= 3.0 and (touch_down <= tcp + 1e-9).all()
     assert len(mp.lines) < len(path.points) / 5
+
+
+# Banana2: several circuits with turnarounds (P4) as one program ---------------------
+
+
+@pytest.fixture(scope="module")
+def circuits(banana2_circuits):
+    s, path, _ = banana2_circuits
+    return s, path, machine_path(path, s)
+
+
+def test_banana2_circuits_as_one_program(circuits, tmp_path):
+    _, path, mp = circuits
+    assert len(path.turnarounds) == 3
+    # One program from the first sample to the last, turnarounds included.
+    assert mp.lines[0] == 0 and mp.lines[-1] == len(path.points) - 1
+    program = read_program(write_program(mp, tmp_path, "P4_CIRCUITS"))
+    p, q = program.positions[1:-1], mp.positions()
+    assert len(p) == len(q) > 100
+    np.testing.assert_allclose(p[:, :3], q[:, :3], atol=0.01)
+    np.testing.assert_allclose(p[:, 3:], q[:, 3:], atol=0.001)
+    assert (np.diff(mp.e1) < 0).sum() > 0.8 * len(q)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="P7 open problem: the free fibre runs up to 650 mm along Banana2's body "
+    "(at one sample after the second turnaround it jumps from 183 to 630 mm, E1 by "
+    "-62 deg), and the TCP so far ahead turns back about the axis on 31 lines, "
+    "though the touch-down point winds one way (test_planning_turnaround)",
+)
+def test_banana2_circuits_e1_only_decreases(circuits):
+    _, _, mp = circuits
+    assert not mp.e1_increase.any()

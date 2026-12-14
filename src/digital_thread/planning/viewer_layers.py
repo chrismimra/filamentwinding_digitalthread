@@ -16,11 +16,13 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
   "admissible alpha width" (width of the admissible winding angle range per
   face), the "region numbers" at the listed concave regions and the analysis
   summary in the text panel (switchable with the surface summary).
-- `add_path` (P3): a path of the path engine as a ribbon of tow width coloured by
-  |lambda|/mu, with its bridging points, the end of a failed path and its summary;
-  the slider steps along its points like those of a tow file.
+- `add_path` (P3, P4): a path of the path engine as a ribbon of tow width coloured
+  by |lambda|/mu, with its bridging points, the end of a failed path and its
+  summary; the slider steps along its points like those of a tow file. Its
+  turnarounds are outlined, with the non-wind boundary as a line.
 - `add_machine_path` (P7): a machine path played like a program, with the roller,
-  the free fibre to the touch-down point, the path laid up to it and the flags.
+  the free fibre to the touch-down point, the path laid up to it with its
+  turnarounds (P4) and the flags.
 """
 
 from dataclasses import dataclass
@@ -33,7 +35,9 @@ from digital_thread import dataset, geometry
 from digital_thread.planning import kuka
 from digital_thread.planning.analysis import CLASSES, MandrelAnalysis
 from digital_thread.planning.curvature import face_frames
+from digital_thread.planning.engine import SLIP_MARGIN
 from digital_thread.planning.surface import TOW_WIDTH
+from digital_thread.planning.turnaround import boundary_clearance, turnaround_boundary
 
 TOW_COLOURS = ("royalblue", "seagreen", "darkorange", "purple", "firebrick", "teal")
 # Windability classes, by class code (analysis.CLASSES).
@@ -44,6 +48,9 @@ NONE_COLOUR = "magenta"  # faces that admit no alpha (unwindable, non-wind area)
 RATIO_CMAP, SLIP_COLOUR, BRIDGE_COLOUR = "viridis", "red", "magenta"
 RATIO_BAR = "|lambda| / mu"
 CROSS = 10.0  # mm, half the length of the cross at the end of a failed path
+# Turnarounds (P4): the ribbon's edges outlined; the non-wind boundary as a line;
+# a turnaround short of the distance marked where it comes closest.
+TURNAROUND_COLOUR, BOUNDARY_COLOUR, SHORTFALL_COLOUR = "cyan", "black", "orangered"
 
 
 # Tows -----------------------------------------------------------------------
@@ -166,10 +173,16 @@ def tow_ribbon(points, normals, width, tangents=None):
 
 def add_path(viewer, path, name="path", width=TOW_WIDTH):
     """A path of the path engine (engine.TowPath) as the layer `name`, appended to
-    `viewer.tows`: a ribbon of `width` (mm) coloured by |lambda|/mu from 0 to 1
-    (SLIP_COLOUR above, BRIDGE_COLOUR where it bridges), its bridging points as
-    markers and a cross at the end of a failed path; the steps run along its points,
-    each showing the path up to its point (without a program). Its summary joins the "path summary" panel, switchable with the surface summary."""
+    `viewer.tows`: a ribbon of `width` (mm) coloured by |lambda|/mu from 0 to
+    SLIP_MARGIN (SLIP_COLOUR above, where it slips; BRIDGE_COLOUR where it
+    bridges), its bridging points as markers and a cross at the end of a failed
+    path; the steps run along its points, each showing the path up to its point
+    (without a program). Its turnarounds (P4) are outlined in TURNAROUND_COLOUR
+    (layer "<name> turnarounds", growing with the path; one short of the distance
+    marked in SHORTFALL_COLOUR where it comes closest to the boundary), with the
+    non-wind boundary of the surface as a line ("non-wind boundary", once per
+    viewer). Its summary
+    joins the "path summary" panel, switchable with the surface summary."""
     p = viewer.plotter
     tow = _add_tow(
         viewer,
@@ -179,7 +192,7 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
         width,
         path.ratio,
         path.tangents,
-        clim=(0.0, 1.0),
+        clim=(0.0, SLIP_MARGIN),
         cmap=RATIO_CMAP,
         above_color=SLIP_COLOUR,
         nan_color=BRIDGE_COLOUR,
@@ -221,9 +234,84 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
             cross.lines = all_lines if last >= len(path.points) - 1 else all_lines[:0]
 
         viewer.add_stepper(show_up_to)
+    if len(path.turnarounds):
+        laid = None
+        if viewer.playback is None:
+
+            def laid(i):
+                return i - tow.offset
+
+        _add_turnarounds(viewer, tow.name, path, width, laid)
     _path_summary(viewer, f"{tow.name}: {path.summary()}")
     viewer.step(viewer.n_steps - 1)
     return tow
+
+
+def _add_turnarounds(viewer, name, path, width, laid=None):
+    """The turnarounds of a path: the edges of its ribbon over them as lines (layer
+    "<name> turnarounds"), a marker on each one short of the distance at its sample
+    closest to the boundary (non-wind boundary and surface edges; in the same
+    layer), and the non-wind boundary of the surface (layer "non-wind boundary",
+    once). With laid(i) (the path segments laid at global step i, as the ribbon's)
+    they grow with the slider; without, they are shown in full."""
+    p = viewer.plotter
+    edges = tow_ribbon(path.points, path.normals, width, path.tangents).points
+    edges = edges.reshape(-1, 3, 3)
+    segment = np.flatnonzero(path.in_turnaround[:-1] & path.in_turnaround[1:])
+    ends = np.stack([3 * segment, 3 * segment + 3], axis=1)  # left edge
+    ends = np.stack([ends, ends + 2], axis=1).reshape(-1, 2)  # and the right one
+    all_lines = np.column_stack([np.full(len(ends), 2), ends]).ravel()
+    outline = pv.PolyData(edges.reshape(-1, 3), lines=all_lines)
+    actor = p.add_mesh(
+        outline, color=TURNAROUND_COLOUR, line_width=4, render_lines_as_tubes=True
+    )
+    viewer.add_layer(f"{name} turnarounds", actor)
+    boundary = turnaround_boundary(viewer.surface)
+    closest = boundary_clearance(boundary.segments)
+    flagged = np.array(
+        [a + np.argmin(closest(path.points[a : b + 1])) for a, b in path.turnarounds],
+        dtype=np.int64,
+    )[path.shortfall > 0]
+    marks = pv.PolyData(path.points[flagged])
+    if len(flagged):
+        viewer.extend_layer(
+            f"{name} turnarounds",
+            [
+                p.add_mesh(
+                    marks,
+                    color=SHORTFALL_COLOUR,
+                    point_size=14,
+                    render_points_as_spheres=True,
+                )
+            ],
+        )
+    if laid is not None:
+        all_marks = marks.verts.copy()
+
+        def show_up_to(i):
+            """The outline of the turnarounds laid at global step i."""
+            shown = np.searchsorted(segment, laid(i))  # segments before it
+            outline.lines = all_lines[: 3 * 2 * shown]
+            k = np.searchsorted(flagged, laid(i), side="right")
+            marks.verts = all_marks[: 2 * k]
+
+        viewer.add_stepper(show_up_to)
+    if "non-wind boundary" not in viewer.layers:
+        segments = boundary.nonwind
+        ids = np.arange(2 * len(segments)).reshape(-1, 2)
+        lines = np.column_stack([np.full(len(segments), 2), ids]).ravel()
+        line = pv.PolyData(segments.reshape(-1, 3), lines=lines)
+        viewer.add_layer(
+            "non-wind boundary",
+            p.add_mesh(
+                line,
+                color=BOUNDARY_COLOUR,
+                line_width=3,
+                render_lines_as_tubes=True,
+            )
+            if len(segments)
+            else [],
+        )
 
 
 def _cross(point, normal):
@@ -400,8 +488,10 @@ def add_machine_path(viewer, machine_path):
     and the path as a tow-wide ribbon up to the touch-down point (layer "machine
     path", turning with the mandrel), the flagged lines' touch-down points ("machine
     flags", coloured by FLAG_COLOURS) and the summary in the "path summary" panel.
-    The touch-down point of a sub-step is the path sample at its fraction of the
-    move. Returns the Playback."""
+    Its turnarounds (P4) are outlined as by `add_path` (layer "machine path
+    turnarounds", growing with the laid path), with the non-wind boundary. The
+    touch-down point of a sub-step is the path sample at its fraction of the move.
+    Returns the Playback."""
     mp, p, name = machine_path, viewer.plotter, "machine path"
     path, n = mp.path, len(mp.lines)
     viewer.set_machine(mp.machine)
@@ -471,6 +561,12 @@ def add_machine_path(viewer, machine_path):
         roller.points = np.stack([tcp[i] - half[i], tcp[i] + half[i]])
 
     viewer.add_stepper(show)
+    if len(path.turnarounds):
+
+        def laid(i):
+            return int(np.floor(sample[i]))
+
+        _add_turnarounds(viewer, name, path, TOW_WIDTH, laid)
     _path_summary(viewer, f"{name}: {mp.summary()}")
     viewer.step(viewer.n_steps - 1)
     return playback

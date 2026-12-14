@@ -5,6 +5,7 @@ a marker comment; the test runs that cell on its own and compares results.
 """
 
 import json
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from digital_thread.planning import (
     curvature,
     engine,
     spine,
+    turnaround,
 )
 from digital_thread.planning import cell as cell_module
 from digital_thread.planning.cell import cell_transform
@@ -371,15 +373,22 @@ def test_path_directions_and_tendencies_match_notebook():
     arc = np.append(0, np.cumsum(rng.uniform(0, 3, len(faces) - 1)))
     arc[1:500:7] = arc[:499:7] + 0.01  # some closer than 0.05 mm
     turns = rng.normal(0, 0.01, len(faces))
+    mu = np.where(rng.random(len(faces)) < 0.2, 0.15, 0.2)  # tow-tow stretches
     results = []
     for get in (engine.__dict__, nb):
         kappa_n = get["normal_curvature"](directions, *curvatures)
         mean = get["window_average"](turns, arc, 6.35)
         lam = get["slippage_tendency"](turns, kappa_n, arc, 6.35, 0.0005)
+        window = get["friction_window"](mu, kappa_n, arc, 6.35, 0.0005)
+        # On a path of no length.
+        still = get["friction_window"](mu[:3], kappa_n[:3], np.zeros(3), 6.35, 0.0005)
         alpha = get["winding_angle"](directions, at, normals)
-        # A wavy line with points closer than 0.05 mm, smoothed.
+        # A wavy line with points closer than 0.05 mm, smoothed; also split.
         smooth = get["smooth_path"](vertices[:500], arc[:500], 2.0, 0.02, 30.0)
-        results.append((kappa_n, mean, lam, alpha, *smooth))
+        split = get["smooth_path"](
+            vertices[:500], arc[:500], 2.0, 0.02, 30.0, arc[[0, 100, 101, 300]]
+        )
+        results.append((kappa_n, mean, lam, window, still, alpha, *smooth, *split))
     for a, b in zip(*results, strict=True):
         np.testing.assert_array_equal(a, b)
 
@@ -427,6 +436,98 @@ def test_path_engine_matches_notebook():
                 ended.add(results[0][-1])
     assert ended >= {None, "non-wind area", "surface edge"}
     assert engine.VERTEX_TOL == nb["VERTEX_TOL"]
+    assert engine.SLIP_MARGIN == nb["SLIP_MARGIN"]
+
+
+def test_turnarounds_match_notebook():
+    namespace = notebook_cell("# Curvature", PLANNING)
+    namespace.update(notebook_cell("# Windability", PLANNING))
+    namespace = notebook_cell("# Path engine:", PLANNING, namespace)
+    nb = notebook_cell("# Turnarounds:", PLANNING, namespace)
+    s = ref.surface("vessel", 20.0, 5.0)  # with non-wind circles on its domes
+    rng = np.random.default_rng(29)
+    tilted = s.axis_point + [0.5, 0.0, -0.3], ref._unit(np.array([0.01, 1.0, 0.02]))
+    boundaries = []
+    for axis in ((s.axis_point, s.axis_dir), tilted):
+        for args in ((20.0, None), (20.0, (-46.0, 340.0)), (None, None)):
+            args = (s.vertices, s.faces, *axis, *args)
+            ours = turnaround.nonwind_boundary(*args)
+            np.testing.assert_array_equal(ours, nb["nonwind_boundary"](*args))
+            boundaries.append(ours)
+    # The range cuts the circle on the dome at -y: its end is the boundary there.
+    assert len(boundaries[0]) > len(boundaries[1]) > 0 == len(boundaries[2])
+    assert (boundaries[1][..., 1] == -46.0).any()
+    points = s.vertices[rng.choice(len(s.vertices), 300)]
+    for segments in boundaries[1:3]:
+        np.testing.assert_array_equal(
+            turnaround.boundary_clearance(segments)(points),
+            nb["boundary_clearance"](segments)(points),
+        )
+    for a, b in zip(
+        turnaround.densify(points, 0.7), nb["densify"](points, 0.7), strict=True
+    ):
+        np.testing.assert_array_equal(a, b)
+    normals = s.face_normals[rng.choice(len(s.faces), 20)]
+    directions = np.cross(normals, rng.normal(size=normals.shape))
+    for d, n, t in zip(directions, normals, rng.normal(size=normals.shape)):
+        assert turnaround.course(d, t, n) == nb["course"](d, t, n)
+    # Whole paths with turnarounds (one at each dome) from the cylinder part.
+    spine_args = s.axis_point, s.axis_dir, s.spine_stations, s.spine_tangents
+    curvatures = s.k1, s.k2, s.d1
+    face = int(
+        np.argmin(np.linalg.norm(s.vertices[s.faces].mean(1) - [50, 150, 0], axis=1))
+    )
+    centroid = s.vertices[s.faces[face]].mean(axis=0)
+    mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
+    friction = 0.0005, (0.2, 0.15), s.tow_count, 6.35
+    for priority in ("geodesic", "angle"):
+        results = []
+        for get, run in ((engine.__dict__, turnaround.__dict__), (namespace, nb)):
+            trace = partial(
+                get["trace_path"],
+                s.vertices,
+                s.faces,
+                s.face_normals,
+                get["neighbour_faces"](s.faces),
+                s.nonwind,
+            )
+            tangent = get["spine_tangent"](centroid[None], *spine_args)[0]
+            start = (
+                centroid,
+                face,
+                get["path_direction"](tangent, s.face_normals[face], 25, 1),
+            )
+            target, legs = run["mirrored_course"](s.face_normals, spine_args), None
+            if priority == "angle":
+                target = run["set_course"](25)
+                legs = run["angle_legs"](25, mesh, spine_args, curvatures, *friction)
+            steering = run["hold_turnaround"](
+                target, s.face_normals, spine_args, curvatures, *friction
+            )
+            clearance = run["boundary_clearance"](boundaries[0])
+            axis = s.axis_point, s.axis_dir
+            results.append(
+                run["trace_turnarounds"](
+                    trace, steering, clearance, 3.175, start, 1000.0, 1, legs, axis
+                )
+            )
+        ours, theirs = results
+        assert len(ours.start_end_arcs) == 2 and ours.ended is None
+        for a, b in zip(ours.rows, theirs.rows, strict=True):
+            np.testing.assert_array_equal(a, b)
+        assert ours.ended == theirs.ended
+        for name in ("start_end_arcs", "shortfall", "unfinished"):
+            np.testing.assert_array_equal(getattr(ours, name), getattr(theirs, name))
+    # A leg that reverses on its own: where, and not before it has come a width.
+    y = np.r_[0:20:0.5, 20:0:-0.5][:, None] * [0.0, 1.0, 0.0]
+    for args in (
+        (y, (np.zeros(3), np.eye(3)[1]), 1, 6.35),
+        (y[:15], spine_args[:2], 1, 2),
+    ):
+        assert turnaround.reversal(*args) == nb["reversal"](*args)
+    assert turnaround.reversal(y, (np.zeros(3), np.eye(3)[1]), 1, 6.35) == (40, 53)
+    names = ("SEARCH_TOL", "PIECE", "DENSE", "BOUNDARY_STEP", "NO_ROOM")
+    assert [getattr(turnaround, n) for n in names] == [nb[n] for n in names]
 
 
 def test_cell_frame_matches_notebook():

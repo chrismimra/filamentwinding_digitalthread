@@ -4,10 +4,12 @@ Copy of the notebook cell `# Path engine` (kept identical by the reference test)
 march across the facets along the straightest geodesic (Polthier & Schmies 1998) or
 steered away from it to hold a winding angle or a slippage tendency, the winding angle
 and the slippage tendency (Fu et al. 2017). Package only: `march` with its input checks
-and the snapping of the start point, the friction, `TowPath` with its summary.
+and the snapping of the start point, the friction, the slip flag, the turnarounds
+(module `turnaround`) put together with the march, `TowPath` with its summary.
 """
 
 from dataclasses import dataclass
+from functools import partial
 from itertools import pairwise
 
 import numpy as np
@@ -24,6 +26,7 @@ from digital_thread.planning.curvature import mesh_edges
 from digital_thread.planning.surface import TOW_WIDTH, Surface
 
 VERTEX_TOL = 1e-6  # mm: a path this close to a vertex runs through it
+SLIP_MARGIN = 1.02  # slip: |lambda| > SLIP_MARGIN mu_window (P3 Specs, Flags)
 SPACING = 2.0  # mm between the samples of the smooth path
 SMOOTHING = 0.015  # mm: rms distance of the smooth path from the marched one
 CREASE = 30.0  # degrees: a sharper turn of the marched path is an edge of the CAD
@@ -150,16 +153,39 @@ def slippage_tendency(turns, kappa_n, arc_length, width, tol):
     return np.where(kappa_n > tol, np.nan, lam) + 0.0  # no -0
 
 
-def smooth_path(points, arc_length, spacing, tolerance, crease):
+def friction_window(mu, kappa_n, arc_length, width, tol):
+    """mu (k,) of the marched points averaged over the width (mm) around each point,
+    within the path, as lambda is (`slippage_tendency`): each point's mu (that of
+    the face the path continues on, with which the steering turns there) over the
+    segment before it, where its turn is counted, weighted by kappa_n (k,) of the
+    point before (as `stability_curvature`; 0 over bridging segments). So a path
+    that turns by mu |kappa_n| over each segment has |lambda| equal to it. The slip
+    flag compares lambda with it (P3 Specs). The plain average where the window
+    only bridges; mu itself on a path of no length."""
+    mu = np.asarray(mu, dtype=float)
+    if arc_length[-1] <= 0:
+        return mu
+    steps = np.diff(arc_length, prepend=0.0)
+    over = np.append(0.0, np.nan_to_num(stability_curvature(kappa_n, tol))[:-1])
+    weight = window_average(over * steps, arc_length, width)
+    weighted = window_average(mu * over * steps, arc_length, width)
+    plain = window_average(mu * steps, arc_length, width)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(weight < 0, weighted / weight, plain)
+
+
+def smooth_path(points, arc_length, spacing, tolerance, crease, splits=()):
     """The path as a smooth curve: parametric smoothing splines (Dierckx 1993, Curve
     and Surface Fitting with Splines; scipy's splprep) through the points (k, 3) over
     their arc length (points within 0.05 mm of the last one kept are left out), at an
     rms distance of about `tolerance` (mm), through the first and the last point. A
     turn of more than `crease` (degrees) between two steps is a crease of the surface
     (an edge of the CAD), which is kept: a spline runs up to it and a new one starts.
-    Returns the samples (j, 3) every `spacing` (mm) of arc length, at each crease and
-    at the end, their unit tangents (j, 3) and arc lengths (j,). It leaves the facets,
-    by about the tolerance."""
+    So does a jump of the path's curvature at the arc lengths `splits` (mm; the
+    start and end of a turnaround, P4), which a spline across it would smear.
+    Returns the samples (j, 3) every `spacing` (mm) of arc length, at each crease,
+    split and at the end, their unit tangents (j, 3) and arc lengths (j,). It leaves
+    the facets, by about the tolerance."""
     keep = np.append(True, np.diff(arc_length) > 0.05)
     keep[-1] = True
     u = arc_length[keep]
@@ -170,7 +196,10 @@ def smooth_path(points, arc_length, spacing, tolerance, crease):
     steps = np.diff(points, axis=0)
     steps /= np.linalg.norm(steps, axis=1, keepdims=True)
     cosines = np.einsum("ij,ij->i", steps[1:], steps[:-1])
-    ends = [0, *np.flatnonzero(cosines < np.cos(np.radians(crease))) + 1, len(u) - 1]
+    ends = np.flatnonzero(cosines < np.cos(np.radians(crease))) + 1
+    split = np.abs(u[:, None] - np.asarray(splits, dtype=float)[None]).argmin(axis=0)
+    split = split[(split > 0) & (split < len(u) - 1)]
+    ends = [0, *np.unique(np.append(ends, split)), len(u) - 1]
     samples, tangents, at = [points[:1]], [steps[:1]], [u[:1]]
     for a, b in pairwise(ends):
         weights = np.ones(b + 1 - a)
@@ -206,7 +235,9 @@ def hold_slippage(slip, k1, k2, d1, tol):
     return turn
 
 
-def hold_angle(alpha, heading, mesh, spine, curvatures, tol, mu, tow_count, width):
+def hold_angle(
+    alpha, heading, mesh, spine, curvatures, tol, mu, tow_count, width, left=None, arc=0
+):
     """Steering of `trace_path` towards the winding angle, as far as friction allows:
     the geodesic direction is turned towards the aimed one (`aimed_direction`, with
     its `mesh` and `spine`) by at most mu |kappa_n| per path length, with kappa_n of
@@ -214,13 +245,16 @@ def hold_angle(alpha, heading, mesh, spine, curvatures, tol, mu, tow_count, widt
     geodesic direction is flat or concave (kappa_n >= -tol), nothing presses the tow
     onto the surface: the path runs on as the geodesic. mu is (mandrel-tow, tow-tow):
     tow-tow on a face with tows (`tow_count`) or entered again more than `width` (mm)
-    of path after leaving it (this notebook's P3 rules).
+    of path after leaving it (this notebook's P3 rules); `left` maps the faces of
+    the path before (a leg after a turnaround, P4) to the arc length where it last
+    left them and `arc` is the arc length at the start (both continued).
     The aimed direction, projected onto each facet in turn, still steps from facet to
     facet; the path aims at its trend instead: the aimed directions of the last `width` of path, as angles
     in the frame transported along the path, fitted by a straight line over the arc
     length and taken at the point (no lag where the aim turns steadily)."""
     k1, k2, d1 = curvatures
-    current, arc, left, again = None, 0.0, {}, False
+    current, arc, again = None, float(arc), False
+    left = {} if left is None else left
     heading_angle, aims = 0.0, []  # the path's and the aims' angles, transported
 
     def turn(point, face, direction, step, previous):
@@ -392,26 +426,50 @@ class TowPath:
     alpha: np.ndarray  # (k,) winding angle, deg in (-90, 90] (P2's convention)
     lam: np.ndarray  # (k,) slippage tendency lambda, NaN where the path bridges
     mu: np.ndarray  # (k,) friction coefficient of what lies under the path
-    slips: np.ndarray  # (k,) bool: |lambda| > mu
+    # (k,) mu averaged over the tow width around the sample, as lambda is (P3 Specs)
+    mu_window: np.ndarray
+    slips: np.ndarray  # (k,) bool: |lambda| > SLIP_MARGIN mu_window
     bridges: np.ndarray  # (k,) bool: concave along the path
     snap_distance: float  # mm from the given start point to the winding surface
     failure: str | None  # why the path ended, at points[-1]; None if complete
+    # Turnarounds (P4): per sample whether it lies in one; per turnaround its start
+    # and end sample, its shortfall (mm the centre line comes closer than half a
+    # tow width to the non-wind area or a surface edge; 0 if it keeps the distance)
+    # and whether the path's length ran out in it.
+    in_turnaround: np.ndarray  # (k,) bool
+    turnarounds: np.ndarray  # (j, 2) sample indices
+    shortfall: np.ndarray  # (j,) mm
+    unfinished: np.ndarray  # (j,) bool
 
     @property
     def ratio(self):
-        """|lambda| / mu (k,), NaN where the path bridges."""
-        return np.abs(self.lam) / self.mu
+        """|lambda| / mu (k,), NaN where the path bridges; mu averaged over the
+        same window as lambda (`mu_window`)."""
+        return np.abs(self.lam) / self.mu_window
 
     def summary(self) -> str:
-        """On-screen text: the length, how the path ended, its slippage and
-        bridging, the snapping distance."""
+        """On-screen text: the length, how the path ended, its turnarounds, those
+        short of the distance and an unfinished one (P4), its slippage and bridging, the snapping
+        distance."""
         end = "complete"
         if self.failure is not None:
             x, y, z = self.points[-1]
             end = f"FAILED: {self.failure} at ({x:.1f}, {y:.1f}, {z:.1f}) mm"
         largest = np.max(self.ratio, initial=0.0, where=~self.bridges)
+        turns = (
+            f", {len(self.turnarounds)} turnarounds" if len(self.turnarounds) else ""
+        )
+        short = self.shortfall > 0
+        if short.any():
+            turns += (
+                f", {short.sum()} SHORT of half a tow width by up to "
+                f"{self.shortfall.max():.2f} mm"
+            )
+        if self.unfinished.any():
+            turns += ", the last UNFINISHED"
         return (
-            f"Path: {self.arc_length[-1]:.1f} mm, {len(self.points)} points, {end}\n"
+            f"Path: {self.arc_length[-1]:.1f} mm, {len(self.points)} points, {end}"
+            f"{turns}\n"
             f"  largest |λ|/μ {largest:.2f}; {self.slips.sum()} slipping, "
             f"{self.bridges.sum()} bridging points\n"
             f"  start {self.snap_distance:.2f} mm from the given point"
@@ -427,6 +485,7 @@ def march(
     priority="geodesic",
     slip=None,
     mu=(0.2, 0.15),
+    turnarounds=False,
 ) -> TowPath:
     """A path on the winding surface (bare or built up; not changed).
 
@@ -438,6 +497,14 @@ def march(
     `priority`: "geodesic" (the straightest geodesic) or "angle" (alpha is held to the
     spine as far as friction allows, see `hold_angle`); `slip` sets the slippage
     tendency lambda instead. `mu`: the friction coefficients mandrel-tow and tow-tow.
+    `turnarounds`: where the path's centre line would come closer than half a tow
+    width to the non-wind area or a surface edge it turns around instead of ending
+    (P4, `turnaround.trace_turnarounds`; not with a set slip), and it ends only at
+    its length (or, failed, before the area where no turnaround is workable). A
+    turnaround that cannot keep the distance is flagged with its shortfall. It
+    returns at the mirrored alpha of the turnaround start (geodesic priority) or at
+    the set alpha (angle priority), with the heading reversed; with angle priority
+    a path that reverses on its own reverses its heading too.
     """
     if not 0 <= alpha <= 90:
         raise ValueError(f"alpha must be within 0 to 90 deg, not {alpha:g}")
@@ -449,6 +516,8 @@ def march(
         raise ValueError(f"priority must be 'geodesic' or 'angle', not {priority!r}")
     if slip is not None and priority == "angle":
         raise ValueError("a set slip excludes angle priority")
+    if turnarounds and slip is not None:
+        raise ValueError("turnarounds exclude a set slip")
     s = surface
     scene = mesh_scene(s.vertices, s.faces)
     starts, snap_distance = _snap(s, scene, start)
@@ -490,37 +559,62 @@ def march(
             s.tow_count,
             TOW_WIDTH,
         )
-    points, faces, directions, turns, failure = trace_path(
+    trace = partial(
+        trace_path,
         s.vertices,
         s.faces,
         s.face_normals,
         neighbour_faces(s.faces),
         s.nonwind,
-        point,
-        face,
-        direction,
-        length,
-        turn,
     )
+    start_end_arcs, shortfall = np.zeros((0, 2)), np.zeros(0)
+    unfinished = np.zeros(0, dtype=bool)
+    if turnarounds:
+        traced = turnaround.trace_with_turnarounds(
+            s,
+            trace,
+            spine,
+            curvatures,
+            mu,
+            (point, face, direction),
+            length,
+            heading,
+            alpha if priority == "angle" else None,
+        )
+        (points, faces, directions, turns), failure = traced.rows, traced.ended
+        start_end_arcs, shortfall = traced.start_end_arcs, traced.shortfall
+        unfinished = traced.unfinished
+    else:
+        points, faces, directions, turns, failure = trace(
+            point, face, direction, length, turn
+        )
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     arc_length = np.concatenate([[0.0], np.cumsum(steps)])
     kappa_n = normal_curvature(directions, *(c[faces] for c in curvatures))
     lam = slippage_tendency(turns, kappa_n, arc_length, TOW_WIDTH, FLATNESS_TOL)
     tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length)
     friction = np.where(tow_tow, mu[1], mu[0])
-    marched = arc_length, lam, friction, np.abs(lam) > friction, np.isnan(lam)
+    window = friction_window(friction, kappa_n, arc_length, TOW_WIDTH, FLATNESS_TOL)
+    slips = np.abs(lam) > SLIP_MARGIN * window
+    marched = arc_length, lam, friction, window, slips, np.isnan(lam)
     if arc_length[-1] > 0.1:
         points, tangents, arc_length = smooth_path(
-            points, arc_length, SPACING, SMOOTHING, CREASE
+            points, arc_length, SPACING, SMOOTHING, CREASE, start_end_arcs.ravel()
         )
     else:  # too short to smooth
         tangents = directions
-    lam, friction, slips, bridges = _resample(arc_length, *marched)
+    lam, friction, window, slips, bridges = _resample(arc_length, *marched)
     nearest = scene.compute_closest_points(points.astype(np.float32))
     faces = nearest["primitive_ids"].numpy().astype(np.int64)
     _, normals = closest_points(s.vertices, s.faces, s.vertex_normals, points, scene)
     along = tangents - np.sum(tangents * normals, axis=1)[:, None] * normals
     along /= np.linalg.norm(along, axis=1, keepdims=True)
+    # The samples nearest to the turnarounds' starts and ends (the splines split
+    # there, so they lie on them) and those between.
+    ends = np.abs(arc_length[None] - start_end_arcs.reshape(-1, 1)).argmin(axis=1)
+    ends = ends.reshape(-1, 2)
+    index = np.arange(len(arc_length))[:, None]
+    inside = ((index >= ends[:, 0]) & (index <= ends[:, 1])).any(axis=1)
     return TowPath(
         points=points,
         tangents=tangents,
@@ -530,18 +624,24 @@ def march(
         alpha=winding_angle(along, spine_tangent(points, *spine), normals),
         lam=lam,
         mu=friction,
+        mu_window=window,
         slips=slips,
         bridges=bridges,
         snap_distance=snap_distance,
         failure=failure,
+        in_turnaround=inside,
+        turnarounds=ends,
+        shortfall=shortfall,
+        unfinished=unfinished,
     )
 
 
-def _resample(samples, arc_length, lam, mu, slips, bridges):
-    """lambda, mu and the flags of the marched path (at arc_length) at the samples
-    (arc lengths): lambda interpolated, mu of the nearest marched point, a flag if
-    the marched path has it within half a spacing of the sample (or at the nearest
-    point); lambda NaN where the sample bridges."""
+def _resample(samples, arc_length, lam, mu, mu_window, slips, bridges):
+    """lambda, mu, mu averaged over the window and the flags of the marched path
+    (at arc_length) at the samples (arc lengths): lambda and the window's mu
+    interpolated, mu of the nearest marched point, a flag if the marched path has
+    it within half a spacing of the sample (or at the nearest point); lambda NaN
+    where the sample bridges."""
     edges = (samples[1:] + samples[:-1]) / 2
     lo = np.searchsorted(arc_length, np.append(-np.inf, edges), side="left")
     hi = np.searchsorted(arc_length, np.append(edges, np.inf), side="right")
@@ -553,7 +653,8 @@ def _resample(samples, arc_length, lam, mu, slips, bridges):
     bridges = np.array([bridges[w].any() for w in within])
     ok = ~np.isnan(lam)
     lam = np.interp(samples, arc_length[ok], lam[ok]) if ok.any() else samples * np.nan
-    return np.where(bridges, np.nan, lam), mu[nearest], slips, bridges
+    window = np.interp(samples, arc_length, mu_window)
+    return np.where(bridges, np.nan, lam), mu[nearest], window, slips, bridges
 
 
 def _entered_again(faces, arc_length):
@@ -604,3 +705,7 @@ def _runs_into(surface, point, face, direction):
     outward = np.cross(edges, surface.face_normals[face])
     gap = np.sum((corners - point) * outward, axis=1)
     return bool((gap > 1e-3 * (outward @ direction)).all())
+
+
+# The turnarounds (P4) build on this module: imported once it is complete.
+from digital_thread.planning import turnaround

@@ -332,7 +332,7 @@ def test_path_is_coloured_by_its_slippage_and_its_summary_shown():
     ratio = ribbon.active_scalars.reshape(-1, 3)
     np.testing.assert_allclose(ratio, np.repeat(path.ratio[:, None], 3, 1))
     table = v.layers["path"].actors[0].mapper.lookup_table
-    assert table.scalar_range == (0.0, 1.0)
+    assert table.scalar_range == (0.0, 1.02)  # red above: where it slips (P4)
     assert table.above_range_color == "red" and table.nan_color == "magenta"
     markers = _data(v.layers["path"].actors[1])
     np.testing.assert_allclose(markers.points, path.points[:5], atol=1e-4)
@@ -383,6 +383,54 @@ def test_failed_path_shows_a_cross_at_its_end_and_the_reason():
     v.set_machine(Machine(e1_offset=30.0))
     np.testing.assert_array_equal(np.asarray(cross.user_matrix), v.matrix)
     assert v.screenshot().std() > 0
+    v.plotter.close()
+
+
+def test_turnarounds_are_outlined_with_the_non_wind_boundary():
+    s = surface("vessel", 20.0, 5.0)
+    path = march(s, [50.0, 250.0, 0.0], 25, 1, 400.0, turnarounds=True)
+    v = Viewer(s, off_screen=True)
+    add_path(v, path)
+    assert {"path turnarounds", "non-wind boundary"} <= set(v.layers)
+    # The boundary: the non-wind circle (20 mm round the axis) on both domes.
+    boundary = _data(v.layers["non-wind boundary"].actors[0])
+    rho = np.hypot(boundary.points[:, 0], boundary.points[:, 2])
+    np.testing.assert_allclose(rho, 20.0, atol=0.2)
+    y = boundary.points[:, 1]
+    assert boundary.n_lines > 20 and (y < 0).any() and (y > 300).any()
+    # The outline: both edges of the ribbon over the turnaround, half a tow width
+    # from the path, growing with the slider.
+    outline = _data(v.layers["path turnarounds"].actors[0])
+    (a, b), n = path.turnarounds[0], len(path.points)
+    assert outline.n_lines == 2 * (b - a)
+    lines = outline.lines.reshape(-1, 3)[:, 1:]
+    centre = path.points[lines // 3]
+    side = np.linalg.norm(outline.points[lines] - centre, axis=2)
+    np.testing.assert_allclose(side, 6.35 / 2, rtol=1e-6)
+    for i, shown in ((a, 0), (a + 3, 6), (n - 1, 2 * (b - a))):
+        v.step(v.tows[0].offset + i)
+        assert outline.n_lines == shown
+    assert "1 turnarounds" in v.layers["path summary"].actors[0].GetText(3)
+    assert v.screenshot().std() > 0
+    v.plotter.close()
+
+
+def test_turnaround_short_of_the_distance_is_marked():
+    # A turnaround without room for half a tow width before the open end (y = 400;
+    # test_planning_turnaround): marked where it comes closest, flagged in the
+    # summary.
+    s = surface("cylinder", None, 5.0)
+    path = march(s, [50.0, 273.0, 0.0], 30, 1, 470.0, mu=(0.4, 0.4), turnarounds=True)
+    assert len(path.turnarounds) == 1 and path.shortfall[0] > 0
+    v = Viewer(s, off_screen=True)
+    add_path(v, path)
+    _, marker = v.layers["path turnarounds"].actors
+    outermost = np.argmax(path.points[:, 1])
+    np.testing.assert_allclose(_data(marker).points, path.points[[outermost]])
+    assert "1 SHORT" in v.layers["path summary"].actors[0].GetText(3)
+    for i, shown in ((outermost - 1, 0), (outermost, 1)):
+        v.step(v.tows[0].offset + i)
+        assert _data(marker).n_verts == shown
     v.plotter.close()
 
 
@@ -539,4 +587,26 @@ def test_machine_path_flags_show_on_the_part():
     markers = [_data(a) for a in v.layers["machine flags"].actors]
     assert len(markers) == 1  # collision; the speed is not checked
     np.testing.assert_allclose(markers[0].points, mp.path.points[mp.lines], atol=1e-4)
+    v.plotter.close()
+
+
+def test_machine_path_outlines_its_turnarounds_as_it_lays_them():
+    # A path with turnarounds (P4) played as a program: its turnarounds outlined
+    # (as for add_path) up to the touch-down point, with the non-wind boundary.
+    s = surface("vessel", 20.0, 5.0)
+    path = march(s, [50.0, 250.0, 0.0], 25, 1, 400.0, turnarounds=True)
+    mp = machine_path(path, s)
+    v = Viewer(s, off_screen=True)
+    add_machine_path(v, mp)
+    assert {"machine path turnarounds", "non-wind boundary"} <= set(v.layers)
+    outline = _data(v.layers["machine path turnarounds"].actors[0])
+    ribbon = _data(v.layers["machine path"].actors[0])
+    (a, b), seen = path.turnarounds[0], []
+    for i in range(v.n_steps):
+        v.step(i)
+        laid = ribbon.n_cells // 2  # path segments laid
+        seen.append(outline.n_lines)
+        assert outline.n_lines == 2 * int(np.clip(laid - a, 0, b - a))
+    assert seen[0] == 0 and seen[-1] == 2 * (b - a)
+    assert len(set(seen)) > 3  # it grows
     v.plotter.close()

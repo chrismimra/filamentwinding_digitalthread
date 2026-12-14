@@ -90,3 +90,33 @@ def processed_committed(tmp_path_factory, request):
         return cache[name]
 
     return get
+
+
+# Banana2 (gmsh), the planning tests' real mandrel ---------------------------------
+
+# Several circuits on Banana2 (P4): a geodesic from the usage cell's start point at
+# 55 deg towards -y, 7000 mm: it reverses on its own at the rounded ends three
+# times, then turns around at the +y end, the -y end and once more (3 turnarounds,
+# about 3.5 circuits). At lower alpha the geodesic on the curved body passes
+# alpha = 0 and winds back (the body angle increases); at higher alpha it reverses
+# on its own at both ends.
+BANANA2_CIRCUITS = ([0.0, 50.0, 20.0], 55.0, -1, 7000.0)
+
+
+@pytest.fixture(scope="session")
+def banana2_surface():
+    """Banana2's winding surface (test_planning_surface_step), built once."""
+    pytest.importorskip("gmsh", reason="gmsh runs on the processing station only")
+    from test_planning_surface_step import banana2
+
+    return banana2()
+
+
+@pytest.fixture(scope="session")
+def banana2_circuits(banana2_surface):
+    """The Banana2 circuits path with turnarounds (P4), marched once: the surface,
+    the path and the march's inputs (start, alpha, heading, length)."""
+    from digital_thread.planning import march
+
+    path = march(banana2_surface, *BANANA2_CIRCUITS, turnarounds=True)
+    return banana2_surface, path, BANANA2_CIRCUITS
