@@ -26,6 +26,9 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
 - `add_plan` (P5): a plan of plies as one ribbon, laid circuit by circuit with the
   slider, with its turnarounds, the coverage map per ply and the build-up
   thickness.
+- `add_waypoints` (P6): a waypoint path as `add_path` shows a path, with its
+  waypoints as spheres (turnaround waypoints in their own colour) and its
+  auxiliary waypoints as hollow spheres.
 """
 
 from dataclasses import dataclass
@@ -59,6 +62,10 @@ TURNAROUND_COLOUR, BOUNDARY_COLOUR, SHORTFALL_COLOUR = "cyan", "black", "oranger
 COVERAGE_COLOURS, BUILDUP_CMAP = ("white", "mediumseagreen", "darkorange"), "plasma"
 EXTENSION_COLOUR = "magenta"  # the landing extensions (P5), outlined as turnarounds
 CONNECTOR_COLOUR = "gold"  # the connectors between plies (P5), likewise
+# The waypoints (P6): spheres; turnaround waypoints as the turnarounds' outline;
+# auxiliary waypoints hollow (wireframe).
+WAYPOINT_COLOUR, AUXILIARY_COLOUR = "black", "orangered"
+WAYPOINT_RADIUS = 4.0  # mm
 
 
 # Tows -----------------------------------------------------------------------
@@ -708,3 +715,48 @@ def add_plan(viewer, plan):
     viewer.add_layer("build-up thickness", actors, visible=False, group="colour")
     _path_summary(viewer, plan.summary())
     viewer.step(n - 1)
+
+
+# P6 waypoint path ------------------------------------------------------------------
+
+
+def add_waypoints(viewer, path, name="path", width=TOW_WIDTH):
+    """A P6 waypoint path (engine.TowPath with `waypoints`) as by `add_path` (layer
+    `name`: the ribbon coloured by |lambda|/mu on P4's scale, growing with the
+    slider, its turnarounds outlined) with its waypoints as spheres of
+    WAYPOINT_RADIUS (layer "<name> waypoints": WAYPOINT_COLOUR, turnaround
+    waypoints in TURNAROUND_COLOUR, one actor each where there are any) and its
+    auxiliary waypoints as hollow (wireframe) spheres in AUXILIARY_COLOUR (layer
+    "<name> auxiliary waypoints", only if there are any). The spheres are shown in
+    full. Returns the Tow of `add_path`."""
+    tow = add_path(viewer, path, name, width)
+    w, p = path.waypoints, viewer.plotter
+    actors = [
+        p.add_mesh(_spheres(w.points[mask]), color=colour, smooth_shading=True)
+        for mask, colour in (
+            (~w.turnaround, WAYPOINT_COLOUR),
+            (w.turnaround, TURNAROUND_COLOUR),
+        )
+        if mask.any()
+    ]
+    viewer.add_layer(f"{tow.name} waypoints", actors)
+    if len(w.auxiliary):
+        viewer.add_layer(
+            f"{tow.name} auxiliary waypoints",
+            p.add_mesh(
+                _spheres(w.auxiliary),
+                color=AUXILIARY_COLOUR,
+                style="wireframe",
+                line_width=2,
+            ),
+        )
+    viewer.step(viewer.n_steps - 1)
+    return tow
+
+
+def _spheres(points):
+    """Spheres of WAYPOINT_RADIUS at the points (j, 3), as one PolyData."""
+    sphere = pv.Sphere(radius=WAYPOINT_RADIUS, theta_resolution=16, phi_resolution=12)
+    return pv.PolyData(np.asarray(points, dtype=float)).glyph(
+        geom=sphere, scale=False, orient=False
+    )

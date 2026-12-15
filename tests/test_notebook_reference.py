@@ -32,6 +32,7 @@ from digital_thread.planning import (
     plies,
     spine,
     turnaround,
+    waypoints,
 )
 from digital_thread.planning import cell as cell_module
 from digital_thread.planning.cell import cell_transform
@@ -766,3 +767,134 @@ def test_machine_path_matches_notebook():
         "PICK_TOL",
     )
     assert [getattr(cell_module, n) for n in names] == [nb[n] for n in names]
+
+
+def test_waypoint_mode_matches_notebook():
+    # The cell uses _arc of the cell # Turnarounds, which runs after the path engine.
+    namespace = notebook_cell("# Curvature", PLANNING)
+    namespace.update(notebook_cell("# Windability", PLANNING))
+    namespace = notebook_cell("# Path engine:", PLANNING, namespace)
+    namespace = notebook_cell("# Turnarounds:", PLANNING, namespace)
+    nb = notebook_cell("# Waypoint mode:", PLANNING, namespace)
+
+    def project(points):
+        """Closest points and normals of the cylinder r 50 about +Y."""
+        radial = points * [1.0, 0.0, 1.0]
+        normals = radial / np.linalg.norm(radial, axis=1, keepdims=True)
+        return normals * 50.0 + points * [0.0, 1.0, 0.0], normals
+
+    # A curve on the cylinder: a helix with a bump, its ends and middle fixed.
+    rng = np.random.default_rng(41)
+    s = np.linspace(0.0, 120.0, 61)
+    phi = s * np.sin(np.radians(40.0)) / 50.0 + 0.05 * np.sin(s / 15.0)
+    y = s * np.cos(np.radians(40.0)) + rng.normal(0.0, 0.05, len(s))
+    points = np.stack([50 * np.cos(phi), y, -50 * np.sin(phi)], axis=1)
+    points, normals = project(points)
+    fixed = np.zeros(len(s), dtype=bool)
+    fixed[[0, 30, -1]] = True
+    for name in ("turning_angles", "sideways"):
+        ours = getattr(waypoints, name)(points, normals)
+        np.testing.assert_array_equal(ours, nb[name](points, normals))
+    args = (points, normals)
+    assert waypoints.curve_energy(*args) == nb["curve_energy"](*args)
+    step = waypoints.curve_step(*args, fixed)
+    np.testing.assert_array_equal(step, nb["curve_step"](*args, fixed))
+    assert (step[fixed] == 0).all() and (step[~fixed] != 0).any()
+    ours = waypoints.smoothest_curve(points, fixed, project)
+    theirs = nb["smoothest_curve"](points, fixed, project)
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    energies, converged = ours[2], ours[3]
+    assert converged and energies[-1] < 0.01 * energies[0]
+    np.testing.assert_array_equal(ours[0][fixed], points[fixed])
+    for energies in ([1.0] * 10, [1.0] * 11, [1.0, *[0.5] * 10], [0.0] * 11):
+        assert waypoints.settled(energies) == nb["settled"](energies)
+    assert waypoints.settled([1.0] * 11) and not waypoints.settled([1.0] * 10)
+    # The G1 condition: the ghost node behind the first, against the direction.
+    direction = np.array([0.0, 1.0, 0.0])
+    ours = waypoints.with_start_direction(points, fixed, direction)
+    theirs = nb["with_start_direction"](points, fixed, direction)
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(ours[0][0], points[0] - [0.0, 2.0, 0.0])
+    assert ours[1][0] and (ours[1][1:] == fixed).all()
+    names = (
+        "NODE_SPACING",
+        "STOP_TOL",
+        "STOP_WINDOW",
+        "ENERGY_FLOOR",
+        "MAX_ITERATIONS",
+        "DAMPING",
+        "AUXILIARY_MOVES",
+        "SLIP_WEIGHT",
+        "SLIP_TARGET",
+        "SLIP_RAISE",
+        "STALL_TOL",
+        "MAX_ROUNDS",
+        "MAX_GROWTH",
+    )
+    assert [getattr(waypoints, n) for n in names] == [nb[n] for n in names]
+    # The slip penalty: P3's window average as a matrix, lambda, the penalised
+    # energy and step, the rounds (kappa_n of a helix at 40 deg, mu 0.05).
+    arc = np.concatenate([[0.0], np.cumsum(rng.uniform(1.0, 3.0, 60))])
+    amounts = rng.normal(size=61)
+    for width in (6.35, 1.0, 500.0):
+        window = waypoints.window_matrix(arc, width)
+        np.testing.assert_array_equal(
+            window.toarray(), nb["window_matrix"](arc, width).toarray()
+        )
+        np.testing.assert_allclose(
+            window @ amounts, engine.window_average(amounts, arc, width), atol=1e-12
+        )
+
+    def frame(at, _):
+        return np.full(len(at), -(np.sin(np.radians(40.0)) ** 2) / 50), np.full(
+            len(at), 0.05
+        )
+
+    slip = (1e-4, frame, 6.35)
+    ours = waypoints.slip_terms(points, normals, frame, 6.35)
+    theirs = nb["slip_terms"](points, normals, frame, 6.35)
+    for i in (0, 1, 3):
+        np.testing.assert_array_equal(ours[i], theirs[i])
+    np.testing.assert_array_equal(ours[2].toarray(), theirs[2].toarray())
+    assert waypoints.curve_energy(*args, slip) == nb["curve_energy"](*args, slip)
+    assert waypoints.curve_energy(*args, slip) > waypoints.curve_energy(*args)
+    np.testing.assert_array_equal(
+        waypoints.curve_step(*args, fixed, slip),
+        nb["curve_step"](*args, fixed, slip),
+    )
+    ours = waypoints.least_slip(points, fixed, project, frame, 6.35, lambda c: True)
+    theirs = nb["least_slip"](points, fixed, project, frame, 6.35, lambda c: True)
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert ours.after < ours.before and ours.rounds >= 1
+    np.testing.assert_array_equal(ours[0][fixed], points[fixed])
+    # The non-wind area: runs too close, the auxiliary waypoint, the pushed curve.
+    depth = np.array([9.0, 2.0, -1.0, 5.0, 3.0, 1.0])
+    ours, theirs = waypoints.intrusions(depth, 3.0), nb["intrusions"](depth, 3.0)
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert [list(r) for r in ours] == [[1, 2], [5]]
+    # A boundary line along the cylinder at body angle 0 (z = 0, x = 50).
+    line = np.column_stack(
+        [np.full(201, 50.0), np.linspace(0, 200, 201), np.zeros(201)]
+    )
+
+    def nearest(at):
+        at = np.asarray(at).reshape(-1, 3)
+        i = np.linalg.norm(at[:, None] - line[None], axis=2).argmin(axis=1)
+        return np.linalg.norm(at - line[i], axis=1), line[i]
+
+    deepest = project(np.array([[50.0, 100.0, 1.0]]))[0][0]
+    args = (deepest, True, nearest, 8.0, project)
+    ours = waypoints.auxiliary_waypoint(*args)
+    np.testing.assert_array_equal(ours, nb["auxiliary_waypoint"](*args))
+    assert nearest(ours)[0][0] == pytest.approx(8.0, abs=1e-6)
+    assert ours[2] < 0  # across the boundary from the deepest node
+    ours = waypoints.pushed_curve(points, fixed, 20, points[20] + [0, 0, 1.0])
+    theirs = nb["pushed_curve"](points, fixed, 20, points[20] + [0, 0, 1.0])
+    for a, b in zip(ours, theirs, strict=True):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(ours[0][[0, 30]], points[[0, 30]])
+    assert ours[1][20] and ours[1].sum() == fixed.sum() + 1

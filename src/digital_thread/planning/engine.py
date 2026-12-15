@@ -7,12 +7,14 @@ and the slippage tendency (Fu et al. 2017). Package only: `march` with its input
 and the snapping of the start point, the friction, the slip flag, the turnarounds
 (module `turnaround`) put together with the march, `TowPath` with its summary, its
 first samples (`TowPath.first`, `TowPath.up_to`) and paths joined into one
-(`TowPath.join`, P5).
+(`TowPath.join`, P5), and the helpers the turnarounds and the waypoint mode share:
+`surface_spine`, `path_curvatures`, `path_flags` and `sample_frames`.
 """
 
 from dataclasses import dataclass, fields
 from functools import partial
 from itertools import pairwise
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.interpolate import splev, splprep
@@ -26,6 +28,9 @@ from digital_thread.planning.analysis import (
 )
 from digital_thread.planning.curvature import mesh_edges
 from digital_thread.planning.surface import TOW_WIDTH, Surface
+
+if TYPE_CHECKING:
+    from digital_thread.planning.waypoints import Waypoints
 
 VERTEX_TOL = 1e-6  # mm: a path this close to a vertex runs through it
 SLIP_MARGIN = 1.02  # slip: |lambda| > SLIP_MARGIN mu_window (P3 Specs, Flags)
@@ -447,6 +452,9 @@ class TowPath:
     unfinished: np.ndarray  # (j,) bool
     # (k,) bool: in a turnaround's hold at alpha = 90 deg (P5 landing extension)
     in_extension: np.ndarray
+    # The waypoints of a waypoint path (P6, `waypoints.Waypoints`), else None; a
+    # part of the path (`first`, `up_to`, `join`) has none.
+    waypoints: "Waypoints | None" = None
 
     @property
     def ratio(self):
@@ -543,7 +551,7 @@ class TowPath:
     def summary(self) -> str:
         """On-screen text: the length, how the path ended, its turnarounds, those
         short of the distance and an unfinished one (P4), its slippage and bridging, the snapping
-        distance."""
+        distance; a waypoint path's waypoints (P6)."""
         end = "complete"
         if self.failure is not None:
             x, y, z = self.points[-1]
@@ -560,13 +568,16 @@ class TowPath:
             )
         if self.unfinished.any():
             turns += ", the last UNFINISHED"
-        return (
+        text = (
             f"Path: {self.arc_length[-1]:.1f} mm, {len(self.points)} points, {end}"
             f"{turns}\n"
             f"  largest |λ|/μ {largest:.2f}; {self.slips.sum()} slipping, "
             f"{self.bridges.sum()} bridging points\n"
             f"  start {self.snap_distance:.2f} mm from the given point"
         )
+        if self.waypoints is not None:
+            text += "\n" + self.waypoints.summary()
+        return text
 
 
 def march(
@@ -638,7 +649,7 @@ def march(
         )
     if s.nonwind[starts[0][1]]:
         raise ValueError("the start point is in the non-wind area")
-    spine = s.axis_point, s.axis_dir, s.spine_stations, s.spine_tangents
+    spine = surface_spine(s)
 
     mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
 
@@ -651,9 +662,7 @@ def march(
     direction = aim(point, face)
     if direction is None:
         raise ValueError("the surface is perpendicular to the spine at the start point")
-    # As in P2: next to a surface edge the curvature of the nearest interior face.
-    source = nearest_interior(s.vertices, s.faces, s.surface_edges, EDGE_MARGIN)
-    curvatures = s.k1[source], s.k2[source], s.d1[source]
+    curvatures = path_curvatures(s)
     turn = None
     if slip is not None:
         turn = hold_slippage(slip, *curvatures, FLATNESS_TOL)
@@ -718,15 +727,8 @@ def march(
         points, faces, directions, turns, failure = trace(
             point, face, direction, length, turn
         )
-    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
-    arc_length = np.concatenate([[0.0], np.cumsum(steps)])
-    kappa_n = normal_curvature(directions, *(c[faces] for c in curvatures))
-    lam = slippage_tendency(turns, kappa_n, arc_length, width, FLATNESS_TOL)
-    tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length, width)
-    friction = np.where(tow_tow, mu[1], mu[0])
-    window = friction_window(friction, kappa_n, arc_length, width, FLATNESS_TOL)
-    slips = np.abs(lam) > SLIP_MARGIN * window
-    marched = arc_length, lam, friction, window, slips, np.isnan(lam)
+    marched = path_flags(s, curvatures, points, faces, directions, turns, mu, width)
+    arc_length = marched[0]
     if arc_length[-1] > 0.1:
         points, tangents, arc_length = smooth_path(
             points, arc_length, SPACING, SMOOTHING, CREASE, splits
@@ -734,11 +736,7 @@ def march(
     else:  # too short to smooth
         tangents = directions
     lam, friction, window, slips, bridges = _resample(arc_length, *marched)
-    nearest = scene.compute_closest_points(points.astype(np.float32))
-    faces = nearest["primitive_ids"].numpy().astype(np.int64)
-    _, normals = closest_points(s.vertices, s.faces, s.vertex_normals, points, scene)
-    along = tangents - np.sum(tangents * normals, axis=1)[:, None] * normals
-    along /= np.linalg.norm(along, axis=1, keepdims=True)
+    faces, normals, alpha = sample_frames(s, scene, points, tangents)
     # The samples nearest to the turnarounds' starts and ends (the splines split
     # there, so they lie on them) and those between.
     ends = np.abs(arc_length[None] - start_end_arcs.reshape(-1, 1)).argmin(axis=1)
@@ -754,7 +752,7 @@ def march(
         normals=normals,
         faces=faces,
         arc_length=arc_length,
-        alpha=winding_angle(along, spine_tangent(points, *spine), normals),
+        alpha=alpha,
         lam=lam,
         mu=friction,
         mu_window=window,
@@ -768,6 +766,53 @@ def march(
         unfinished=unfinished,
         in_extension=extended,
     )
+
+
+def surface_spine(surface):
+    """The spine of a surface as `spine_tangent` and the steering take it: the axis
+    point and direction, the spine stations and their tangents."""
+    s = surface
+    return s.axis_point, s.axis_dir, s.spine_stations, s.spine_tangents
+
+
+def path_curvatures(surface):
+    """The principal curvatures k1, k2 and direction d1 per face that a path uses: as
+    in P2, next to a surface edge those of the nearest interior face."""
+    s = surface
+    source = nearest_interior(s.vertices, s.faces, s.surface_edges, EDGE_MARGIN)
+    return s.k1[source], s.k2[source], s.d1[source]
+
+
+def path_flags(surface, curvatures, points, faces, directions, turns, mu, width):
+    """Arc length, lambda, mu, mu over the window, slip and bridging flags (k,) of a
+    path given per point (the start, every crossing, the end) as `trace_path` gives
+    it: the point, the face it continues on, the direction there and the angle (rad)
+    turned from the geodesic over the segment before it."""
+    s = surface
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    arc_length = np.concatenate([[0.0], np.cumsum(steps)])
+    kappa_n = normal_curvature(directions, *(c[faces] for c in curvatures))
+    lam = slippage_tendency(turns, kappa_n, arc_length, width, FLATNESS_TOL)
+    tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length, width)
+    friction = np.where(tow_tow, mu[1], mu[0])
+    window = friction_window(friction, kappa_n, arc_length, width, FLATNESS_TOL)
+    slips = np.abs(lam) > SLIP_MARGIN * window
+    return arc_length, lam, friction, window, slips, np.isnan(lam)
+
+
+def sample_frames(surface, scene, points, tangents):
+    """The nearest face (k,), the unit normal (k, 3) interpolated from the vertex
+    normals and the winding angle alpha (k,) of samples of a smooth path with unit
+    tangents (k, 3)."""
+    s = surface
+    spine = surface_spine(s)
+    nearest = scene.compute_closest_points(points.astype(np.float32))
+    faces = nearest["primitive_ids"].numpy().astype(np.int64)
+    _, normals = closest_points(s.vertices, s.faces, s.vertex_normals, points, scene)
+    along = tangents - np.sum(tangents * normals, axis=1)[:, None] * normals
+    along /= np.linalg.norm(along, axis=1, keepdims=True)
+    alpha = winding_angle(along, spine_tangent(points, *spine), normals)
+    return faces, normals, alpha
 
 
 def _resample(samples, arc_length, lam, mu, mu_window, slips, bridges):
