@@ -81,7 +81,8 @@ class Viewer:
     cell.Machine, a `machine.json` path or None (defaults). `analysis` is a P2
     MandrelAnalysis of the surface (see `viewer_layers.add_analysis`).
     `off_screen=True` renders without a window (tests, screenshots); None follows
-    pyvista's `OFF_SCREEN`.
+    pyvista's `OFF_SCREEN`. `plotter` draws into a given plotter (e.g. a pyvistaqt
+    QtInteractor embedded in the app) instead of a new one.
     """
 
     def __init__(
@@ -93,6 +94,7 @@ class Viewer:
         machine=None,
         analysis=None,
         off_screen=None,
+        plotter=None,
     ):
         self.surface = surface
         self.machine = cell.as_machine(machine)
@@ -100,7 +102,7 @@ class Viewer:
         self.matrix = self.machine.transform(surface.axis_point, surface.axis_dir)
         self._mandrel_actors = []  # drawn through self.matrix
         self._mandrel_points = []  # (PolyData, STEP points): labels moved by hand
-        self.plotter = pv.Plotter(off_screen=off_screen, notebook=False)
+        self.plotter = plotter or pv.Plotter(off_screen=off_screen, notebook=False)
         self.plotter.enable_depth_peeling()
         self.layers: dict[str, Layer] = {}
         self.n_steps = 0  # path data sets the number of steps
@@ -305,6 +307,20 @@ class Viewer:
             )
         else:
             self.slider.GetRepresentation().SetMaximumValue(n - 1)
+
+    def take_steps(self):
+        """Detach the current steps and return them (steppers, count, label), so
+        that further path data adds its own steps; `use_steps` switches back."""
+        saved = self._steppers, self.n_steps, self.step_label
+        self._steppers, self.n_steps, self.step_label = [self._step_text], 0, None
+        return saved
+
+    def use_steps(self, saved):
+        """Let the slider step through steps returned by `take_steps`; shows
+        their last step."""
+        self._steppers, n, self.step_label = saved
+        self.set_steps(n)
+        self.step(n - 1)
 
     def _step_text(self, i):
         if self.step_label is not None:

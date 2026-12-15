@@ -1,4 +1,4 @@
-"""App smoke test (slices 1-3): offscreen Qt with the replay camera."""
+"""App smoke tests (slices 1-3, P8b): offscreen Qt with the replay camera."""
 
 import time
 
@@ -9,6 +9,9 @@ from PySide6.QtWidgets import QApplication
 from digital_thread import dataset
 from digital_thread.app import MainWindow
 from digital_thread.camera import ReplayCamera
+from digital_thread.planning.session import Mandrel, PlanSession
+
+STEPS = ["Import", "Plan", "Simulate", "Monitor", "Analyse"]
 
 
 def _wait(app, condition, timeout_s=60):
@@ -27,6 +30,8 @@ def window(cylinder_geometry, tmp_path):
     store = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     store.setValue("pin_input", "line")  # this computer has no GPIO
     win = MainWindow(ReplayCamera(run.folder, loop=True), store)
+    assert win.record.auto_process.isChecked()  # runs are processed in the app
+    win.record.auto_process.setChecked(False)  # the tests stop runs of 2-3 frames
     yield app, win, run
     win.close()
 
@@ -49,7 +54,7 @@ def _start_reference(app, win, run, tmp_path, run_id):
     tab.calibration.setText(str(run.calibration_folder))
     tab.tow_file.setText(str(run.folder / run.tow_file))
     tab.period.setValue(run.nominal_period_s)
-    win.tabs.setCurrentWidget(tab)
+    win.show_page(tab)
     tab.reference_button.click()
     return tab
 
@@ -77,7 +82,8 @@ def test_without_gpio_recording_says_so(cylinder_geometry, no_gpio, tmp_path):
     app = QApplication.instance() or QApplication([])
     run = cylinder_geometry[0]
     store = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
-    win = MainWindow(ReplayCamera(run.folder, loop=True), store)  # default: GPIO27
+    store.setValue("pin_input", "gpio")
+    win = MainWindow(ReplayCamera(run.folder, loop=True), store)
     try:
         tab = _start_reference(app, win, run, tmp_path, "no_gpio_run")
         assert "No GPIO27" in tab.status.text()
@@ -88,7 +94,9 @@ def test_without_gpio_recording_says_so(cylinder_geometry, no_gpio, tmp_path):
 
 def test_app_shows_the_tabs_and_a_preview_frame(window):
     app, win, _ = window
-    assert win.tab_names() == ["Preview", "Calibration", "Record", "Results"]
+    assert win.step_names() == STEPS
+    assert win.tab_names() == ["Preview", "Calibration", "Record"]
+    win.show_page(win.preview)
     _wait(app, lambda: win.preview.frames > 0)
     assert not win.preview.image.pixmap().isNull()
     assert "Saturated pixels" in win.preview.status.text()
@@ -102,7 +110,7 @@ def test_record_tab_records_a_run(window, tmp_path):
     tab.calibration.setText(str(run.calibration_folder))
     tab.tow_file.setText(str(run.folder / run.tow_file))
     tab.period.setValue(run.nominal_period_s)
-    win.tabs.setCurrentWidget(tab)
+    win.show_page(tab)
     tab.reference_button.click()
     _wait(app, tab.record_button.isEnabled)
     tab.record_button.click()
@@ -123,7 +131,7 @@ def test_results_tab_shows_the_tow_viewer(window, processed_committed):
 def test_calibration_tab_shows_a_live_view(window):
     app, win, _ = window
     tab = win.calibration
-    win.tabs.setCurrentWidget(tab)
+    win.show_page(tab)
     _wait(app, lambda: tab.live_frames > 0)
     assert tab.board_hint.text() == "Board not found"  # cylinder frames: no board
     tab.live.setChecked(False)
@@ -196,6 +204,7 @@ def losing_window(cylinder_geometry, tmp_path):
     store.setValue("pin_input", "line")  # this computer has no GPIO
     camera = LosingCamera(run.folder, loop=True)
     win = MainWindow(camera, store)
+    win.record.auto_process.setChecked(False)
     yield app, win, run, camera
     win.close()
 
@@ -217,3 +226,122 @@ def test_a_lost_camera_ends_the_recording(losing_window, tmp_path):
     _wait(app, lambda: not tab.active())
     assert "Camera lost: the recording broke off" in tab.status.text()
     assert tab.recorder.folder.exists()
+
+
+def _plan_folder(folder):
+    """A plan folder with a mandrel (an empty STL suffices) and one recorded run."""
+    folder.mkdir()
+    (folder / "cylinder.stl").write_text("solid c\nendsolid c\n")
+    session = PlanSession(folder)
+    session.mandrel = Mandrel(folder / "cylinder.stl", (0, 0, 0), (0, 1, 0))
+    session.save()
+    session.new_run()
+    return folder
+
+
+def test_the_guided_window_opens_a_plan_folder_and_steps_through(window, tmp_path):
+    _, win, _ = window
+    assert win.step_names() == STEPS and win.current_step() == "Import"
+    assert not win.plan_button.isEnabled()
+    assert "plan folder" in win.plan_button.toolTip()
+    folder = _plan_folder(tmp_path / "plan")
+    win.open_project(folder)
+    assert win.ticked() == ["Import", "Monitor"]
+    assert win.surface_button.isEnabled()
+    assert not win.plan_button.isEnabled()
+    assert "start point" in win.plan_button.toolTip()
+    assert "plan" in win.program_button.toolTip()
+    seen = [win.current_step()]
+    for _ in range(4):
+        win.next_button.click()
+        seen.append(win.current_step())
+    assert seen == STEPS and not win.next_button.isEnabled()
+    assert win.current_page() is win.results and win.results.runs.count() == 1
+    win.back_button.click()
+    assert win.current_step() == "Monitor" and win.current_page() is win.preview
+    assert win.record.run_folder().parent == folder / "runs"  # runs go to the project
+    win.save_project_as(tmp_path / "copy")
+    assert (tmp_path / "copy" / "project.json").is_file()
+    assert win.session.folder == tmp_path / "copy"
+
+
+def test_the_guided_pages_plan_simulate_and_write_a_tiny_cylinder(window, tmp_path):
+    """The inputs of the session tests' tiny cylinder typed into the pages, input
+    errors shown at their field and cell, the plan run with progress; Simulate
+    steps through circuits and program moves and writes the program."""
+    from test_planning_session import _cylinder
+
+    from digital_thread.app import ERROR_STYLE
+
+    app, win, _ = window
+    folder = tmp_path / "part"
+    folder.mkdir()
+    stl = _cylinder(folder / "cylinder.stl", length=150.0, n=48)
+    win.open_project(folder)
+    page = win.import_page
+    page.mandrel_file.setText(str(stl))
+    page.axis_point.setText("0, 0")  # two numbers: shown at the field
+    page.build()
+    assert page.axis_point.styleSheet() == ERROR_STYLE
+    assert "3 numbers" in page.axis_point.toolTip()
+    page.axis_point.setText("0, 0, 0")
+    page.axis_dir.setText("0, 1, 0")
+    page.mesh_size.setValue(5.0)
+    page.mu_mandrel.setValue(1.0)
+    page.mu_tow.setValue(1.0)
+    page.build()
+    _wait(app, lambda: not page.busy())
+    assert page.axis_point.styleSheet() == ""
+    assert "Surface ready" in page.status.text()
+    assert "Import" in win.ticked()
+
+    plan = win.plan_page
+    win.go_to(1)
+    plan.start.setText("50, 75, 0")
+    plan.add_ply()
+    for column, text in ((1, "95"), (3, "free"), (4, "2")):
+        plan.plies.item(0, column).setText(text)
+    assert win.plan_button.isEnabled()
+    win.plan_button.click()  # alpha 95: the planner's error at its cell
+    _wait(app, lambda: not plan.busy())
+    assert plan.plies.item(0, 1).toolTip().startswith("winding.json, ply 1: alpha")
+    assert not (folder / "plan.npz").exists()
+    plan.plies.item(0, 1).setText("30")
+    assert plan.plies.item(0, 1).toolTip() == ""
+    win.plan_button.click()
+    assert plan.busy() and not win.plan_button.isEnabled()
+    _wait(app, lambda: not plan.busy())
+    assert "Planned" in plan.status.text(), plan.status.text()
+    assert "parts laid" in plan.progress_text.text()
+    assert (folder / "plan.npz").is_file() and "Plan" in win.ticked()
+    assert plan.summary.toPlainText()
+
+    sim = win.simulate_page
+    win.go_to(2)
+    assert win.simulate_button.isEnabled() and win.program_button.isEnabled()
+    win.simulate_button.click()
+    assert sim.busy()
+    _wait(app, lambda: not sim.busy())
+    assert sim.viewer is not None, sim.status.text()
+    assert "yaw limit" in sim.summary.toPlainText()
+    viewer = sim.viewer
+    moves = viewer.n_steps
+    assert "program step" in viewer.step_text.GetText(2)
+    sim.stepping.setCurrentIndex(sim.stepping.findData("circuits"))
+    assert viewer.n_steps == 2  # one ply of two circuits
+    viewer.step(0)
+    assert "circuit 1 of 2" in viewer.step_text.GetText(2)
+    sim.stepping.setCurrentIndex(sim.stepping.findData(sim.MOVES))
+    assert viewer.n_steps == moves > 2
+    viewer.step(1)
+    assert viewer.current == 1
+    win.program_button.click()
+    _wait(app, lambda: not sim.busy())
+    assert (folder / "winding.src").is_file(), sim.status.text()
+    assert "Simulate" in win.ticked()
+
+    plan.mode.setCurrentIndex(1)  # waypoint mode: a pick fills a new row
+    plan.picked((60.0, 20.0, 0.0))
+    assert win.session.mode == "waypoints"
+    (row,) = win.session.waypoints
+    assert abs(row.x - 50.0) < 0.5 and row.y == 20.0

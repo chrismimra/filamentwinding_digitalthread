@@ -1,17 +1,23 @@
-"""Monitoring app (production, slices 1-3): Preview, Calibration, Record, Results.
+"""Guided app (slices 1-3, notebook 02 P8b): planning and monitoring in one window.
 
-Command: `uv run python -m digital_thread.app [--replay <run folder>]
-[--role capture --share <folder> [--spool <folder>]]`
-With `--replay`, a replay camera serves the frames of a (synthetic) run instead
-of the Basler camera. With the capture role (section 8), runs are recorded into
-a local spool, copied to the shared folder and processed by the processing
-station; the Results tab lists the runs in the shared folder. The tabs are thin; the logic sits in the camera,
-preview, calibration, recorder, process and viewer modules.
+Command: `uv run python -m digital_thread.app [--project <plan folder>]
+[--replay <run folder>]`
+A step bar guides through Import, Plan, Simulate, Monitor and Analyse; the project
+is a plan folder (`PlanSession`), opened and saved from the File menu. Monitor holds
+the Preview, Calibration and Record tabs, Analyse the Results of the project's runs.
+The app runs on the workstation: local camera, the pin on the camera's input line,
+runs recorded into the project's `runs/` and processed in the app. With `--replay`,
+a replay camera serves the frames of a (synthetic) run instead of the Basler camera.
+The capture role of section 8 (`MainWindow(share=...)`: runs recorded into a local
+spool, copied to the shared folder and processed by the processing station) stays
+in the code, unused by `main`. The tabs are thin; the logic sits in the camera,
+preview, calibration, recorder, process, viewer and planning session modules.
 """
 
 import argparse
 import functools
 import inspect
+import re
 import sys
 import threading
 import time
@@ -22,9 +28,10 @@ import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QFont, QImage, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -36,7 +43,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -62,6 +74,13 @@ JOB_POLL_MS = 500  # how often the Calibration tab checks a pending job
 BANNER_REFRESH_MS = 500  # how often the offline banner is updated
 PIN_INPUTS = {"gpio": "Pi GPIO27", "line": "Camera input line"}  # section 3
 PREVIEW_WIDTH = 1024  # displayed width of camera images (super-pixel image halved)
+STEPS = ("Import", "Plan", "Simulate", "Monitor", "Analyse")  # the step bar (P8b)
+TICK = "\u2713 "  # before the name of a step whose outputs exist
+NO_PROJECT = ["a plan folder (File > Open)"]
+ERROR_STYLE = "border: 2px solid #c62828;"  # a field with an input error
+ERROR_COLOUR = "#ffcdd2"  # a table cell with an input error
+PLY_HEADERS = ["type", "angle (deg)", "priority", "landing", "circuits", "hoop range"]
+WAYPOINT_HEADERS = ["X", "Y", "Z", "turnaround", "wraps"]
 
 
 def touch_button(text):
@@ -263,7 +282,11 @@ class PreviewTab(QWidget):
         for key, text in PIN_INPUTS.items():
             self.pin_input.addItem(text, key)
         self.pin_input.setCurrentIndex(
-            self.pin_input.findData(window.store.value("pin_input", "gpio"))
+            self.pin_input.findData(
+                window.store.value(
+                    "pin_input", "gpio" if window.share is not None else "line"
+                )
+            )
         )
         self.pin_input.currentIndexChanged.connect(self.choose_pin_input)
         form = QFormLayout()
@@ -436,7 +459,7 @@ class CalibrationTab(QWidget):
         self._capture = kind
 
     def on_frame(self, raw, timestamp_s):
-        showing = self.window.tabs.currentWidget() is self and self.live.isChecked()
+        showing = self.window.current_page() is self and self.live.isChecked()
         if self._capture is None and not showing:
             return
         s0 = conversion.convert(raw, self.window.camera.polar_pattern).s0
@@ -718,6 +741,7 @@ class RecordTab(QWidget):
         self.incidence = spin(20.0, 0, 89, 1, " °")
         self.auto_process = QCheckBox("Process the run after Stop")
         self.auto_process.setMinimumHeight(48)
+        self.auto_process.setChecked(True)  # runs are processed in the app (P8b)
         self.auto_process.setVisible(window.share is None)  # capture role: always
         self.reference_button = touch_button("Capture reference")
         self.record_button = touch_button("Record")
@@ -758,22 +782,41 @@ class RecordTab(QWidget):
             "recording",
         )
 
+    def project_runs(self):
+        """True when runs go to the open project's `runs/` (no capture role)."""
+        return self.window.session is not None and self.window.share is None
+
     def run_folder(self):
+        """The folder of the next run; with a project a new, empty `runs/<date-time>/`
+        folder of the plan folder (its name becomes the run ID)."""
+        if self.project_runs():
+            folder = self.window.session.new_run()
+            self.run_id.setText(folder.name)
+            return folder
         run_id = self.run_id.text() or datetime.now().strftime("run_%Y%m%d_%H%M%S")
         self.run_id.setText(run_id)
         return Path(self.window.preview.save_location.text()) / run_id
 
     @reported
     def capture_reference(self):
+        cal_folder = Path(self.calibration.text())
+        cal = dataset.read_calibration(cal_folder)
         folder = self.run_folder()
+        try:
+            self._start(folder, cal_folder, cal)
+        except Exception:
+            if self.project_runs() and not any(folder.iterdir()):
+                folder.rmdir()  # no empty run left in the project
+            raise
+
+    def _start(self, folder, cal_folder, cal):
         shared = self.window.shared_run(folder.name)
-        if folder.exists() or (shared is not None and shared.exists()):
+        exists = folder.exists() and not self.project_runs()
+        if exists or (shared is not None and shared.exists()):
             QMessageBox.warning(
                 self, "Run exists", f"{folder} exists; change the run ID."
             )
             return
-        cal_folder = Path(self.calibration.text())
-        cal = dataset.read_calibration(cal_folder)
         store = self.window.store
         store.setValue("calibration", str(cal_folder))
         store.setValue("tow_file", self.tow_file.text())
@@ -798,6 +841,7 @@ class RecordTab(QWidget):
         self.recorder.capture_reference()
         self.window.mirror(folder)
         self.status.setText("Waiting for the next pin pulse (reference) ...")
+        self.window.update_steps()
 
     @reported
     def record(self):
@@ -846,8 +890,9 @@ class RecordTab(QWidget):
 
 
 class ResultsTab(QWidget):
-    """The tow viewer of a processed run, embedded in a Qt canvas. With the
-    capture role, also the list of runs in the shared folder with their state."""
+    """The tow viewer of a processed run, embedded in a Qt canvas, and the list of
+    runs: the project's runs, or with the capture role the runs in the shared
+    folder with their state."""
 
     def __init__(self, window):
         super().__init__()
@@ -862,12 +907,14 @@ class ResultsTab(QWidget):
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.viewer = None
         self.runs = QListWidget()
-        self.runs.setVisible(window.share is not None)
         self.runs.setMaximumWidth(360)
         self.runs.itemClicked.connect(self.open_item)
         self._states = {}
+        self.status = QLabel()
+        self.status.setWordWrap(True)
         view = QVBoxLayout()
         view.addLayout(top)
+        view.addWidget(self.status)
         view.addWidget(self.canvas, stretch=1)
         layout = QHBoxLayout(self)
         layout.addWidget(self.runs)
@@ -895,15 +942,28 @@ class ResultsTab(QWidget):
             fresh = state == "done" and old.get(name, "") != "done"
             if fresh and name in self.window.recorded_here:
                 self.open(self.window.shared_run(name))
-                self.window.tabs.setCurrentWidget(self)
+                self.window.show_page(self)
 
+    def list_project_runs(self, session):
+        """The run folders of the project (None: no project), newest first."""
+        if self.window.share is not None:
+            return
+        self.runs.clear()
+        for folder in reversed(session.runs() if session is not None else []):
+            processed = session.processed(folder)
+            self.runs.addItem(f"{folder.name}: {'done' if processed else 'recorded'}")
+
+    @reported
     def open_item(self, item):
         name = item.text().split(": ")[0]
-        if self._states.get(name) == "done":
+        if self.window.share is None:
+            self.open(self.window.session.folder / "runs" / name)
+        elif self._states.get(name) == "done":
             self.open(self.window.shared_run(name))
 
     def open(self, run_folder, out_folder=None):
         self.run_folder.setText(str(run_folder))
+        self.status.clear()
         self.figure.clear()
         self.viewer = TowViewer(run_folder, out_folder, fig=self.figure)
         self.canvas.draw_idle()
@@ -973,12 +1033,747 @@ def default_spool():
     return Path.home() / "digital_thread" / "spool"
 
 
+class Job(QThread):
+    """A session function in the background: `work(job)`, which may report
+    `job.progress(done, total, text)` and read `job.cancelled`; its result or
+    its error is emitted."""
+
+    progressed = Signal(int, int, str)
+    succeeded = Signal(object)
+    failed = Signal(object)
+
+    def __init__(self, work):
+        super().__init__()
+        self.work = work
+        self.cancelled = False
+
+    def run(self):
+        try:
+            result = self.work(self)
+        except Exception as error:  # noqa: BLE001 (thread boundary: shown on the page)
+            self.failed.emit(error)
+        else:
+            self.succeeded.emit(result)
+
+    def progress(self, done, total, text):
+        self.progressed.emit(done, total, text)
+
+
+def mark(widget, error=None):
+    """Outline a field in red with the error as its tooltip; None clears it."""
+    widget.setStyleSheet(ERROR_STYLE if error else "")
+    widget.setToolTip(str(error) if error else "")
+
+
+def mark_cells(table, cells, error=None):
+    """Colour table cells (row, column) with the error as their tooltip."""
+    table.blockSignals(True)  # a colour is no edit
+    for row, column in cells:
+        item = table.item(row, column)
+        if item is not None:
+            item.setBackground(QColor(ERROR_COLOUR) if error else QBrush())
+            item.setToolTip(str(error) if error else "")
+    table.blockSignals(False)
+
+
+def all_cells(table):
+    return [(r, c) for r in range(table.rowCount()) for c in range(table.columnCount())]
+
+
+def cell_text(table, row, column):
+    item = table.item(row, column)
+    return item.text() if item is not None else ""
+
+
+def table_buttons(*buttons):
+    row = QHBoxLayout()
+    for text, slot in buttons:
+        button = QPushButton(text)
+        button.clicked.connect(slot)
+        row.addWidget(button)
+    return row
+
+
+class SessionPage(QWidget):
+    """A thin step page on the window's PlanSession: `load` fills the fields from
+    the session, `apply` sets the session from the fields (InputError with the
+    key or row named); `fields` maps input keys to their widgets."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.fields = {}
+        self.job = None
+        self._loading = False
+        self.inputs = QWidget()  # disabled while a job runs
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+
+    @property
+    def session(self):
+        return self.window.session
+
+    def busy(self):
+        return self.job is not None
+
+    def changed(self, *_):
+        """A field was edited: apply the fields; an input error is shown at its
+        field."""
+        if self.session is None or self._loading:
+            return
+        self.clear_errors()
+        try:
+            self.apply()
+        except ValueError as error:  # InputError, or a planner check
+            self.window.show_input_error(error)
+            return
+        self.window.update_steps()
+
+    def clear_errors(self):
+        for widgets in self.fields.values():
+            for widget in widgets if isinstance(widgets, list) else [widgets]:
+                mark(widget)
+        self.status.setText("")
+
+    def mark_error(self, error):
+        """Mark the field of the error's key; False if it is not on this page."""
+        widgets = self.fields.get(getattr(error, "key", None))
+        if widgets is None:
+            return False
+        for widget in widgets if isinstance(widgets, list) else [widgets]:
+            mark(widget, error)
+        self.status.setText(f"Error: {error}")
+        return True
+
+    def start_job(self, work, done, text):
+        self.job = Job(work)
+        self.job.succeeded.connect(lambda result: self._ended(done, result))
+        self.job.failed.connect(lambda error: self._ended(self.job_failed, error))
+        self.status.setText(text)
+        self.window.update_steps()
+        self.job.start()
+        return self.job
+
+    def _ended(self, handler, value):
+        self.job.wait()
+        self.job = None
+        handler(value)
+        self.window.update_steps()
+
+    def job_failed(self, error):
+        if not self.window.show_input_error(error):
+            self.status.setText(f"Error: {error}")
+
+
+class ImportPage(SessionPage):
+    """Import: the mandrel, the material and the machine; Build surface."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        file_row, self.mandrel_file = path_field(
+            "Mandrel file", False, "Mandrel (*.step *.stp *.stl)"
+        )
+        self.axis_point = QLineEdit()
+        self.axis_dir = QLineEdit()
+        self.r_nonwind = QLineEdit()
+        self.nonwind_range = QLineEdit()
+        self.mesh_size = spin(5.0, 0.1, 100.0, 2, " mm")
+        self.tow_width = spin(6.35, 0.01, 100.0, 2, " mm")
+        self.tow_thickness = spin(0.25, 0.001, 10.0, 3, " mm")
+        self.mu_mandrel = spin(0.2, 0.0, 5.0, 3)
+        self.mu_tow = spin(0.15, 0.0, 5.0, 3)
+        self.axis_point.setPlaceholderText("x, y, z (mm, STEP frame)")
+        self.axis_dir.setPlaceholderText("x, y, z")
+        self.r_nonwind.setPlaceholderText("empty: none")
+        self.nonwind_range.setPlaceholderText("from, to (mm along the axis)")
+        mandrel = QFormLayout()
+        for label, widget in (
+            ("Mandrel file (STEP, STL)", file_row),
+            ("Axis point", self.axis_point),
+            ("Axis direction", self.axis_dir),
+            ("Non-wind radius (mm)", self.r_nonwind),
+            ("Non-wind axial range", self.nonwind_range),
+            ("Mesh size", self.mesh_size),
+            ("Tow width", self.tow_width),
+            ("Tow thickness", self.tow_thickness),
+            ("μ mandrel-tow", self.mu_mandrel),
+            ("μ tow-tow", self.mu_tow),
+        ):
+            mandrel.addRow(label, widget)
+        self.machine_form = QFormLayout()  # filled on the first project
+        self.machine_fields = {}
+        columns = QHBoxLayout(self.inputs)
+        columns.addLayout(mandrel, stretch=1)
+        columns.addLayout(self.machine_form, stretch=1)
+        self.fields = {
+            "mandrel": self.mandrel_file,
+            "mandrel.file": self.mandrel_file,
+            "mandrel.axis_point": self.axis_point,
+            "mandrel.axis_dir": self.axis_dir,
+            "mandrel.r_nonwind": self.r_nonwind,
+            "mandrel.nonwind_range": self.nonwind_range,
+            "tow_width": self.tow_width,
+            "tow_thickness": self.tow_thickness,
+            "mu": [self.mu_mandrel, self.mu_tow],
+        }
+        self.mandrel_file.textChanged.connect(self.changed)
+        for edit in (self.axis_point, self.axis_dir, self.r_nonwind):
+            edit.editingFinished.connect(self.changed)
+        self.nonwind_range.editingFinished.connect(self.changed)
+        for box in (
+            self.mesh_size,
+            self.tow_width,
+            self.tow_thickness,
+            self.mu_mandrel,
+            self.mu_tow,
+        ):
+            box.valueChanged.connect(self.changed)
+        window.surface_button.clicked.connect(self.build)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.inputs)
+        layout.addWidget(window.surface_button)
+        layout.addWidget(self.status)
+        layout.addWidget(self.summary)
+        layout.addStretch()
+
+    def load(self, session):
+        from digital_thread.planning.session import text_of
+
+        self._loading = True
+        if not self.machine_fields:
+            self.machine_form.addRow(QLabel("Machine (machine.json)"))
+            for name in session.machine_texts():
+                edit = QLineEdit()
+                edit.editingFinished.connect(self.changed)
+                self.machine_form.addRow(name, edit)
+                self.machine_fields[name] = edit
+                self.fields[f"machine.{name}"] = edit
+        m = session.mandrel
+        self.mandrel_file.setText("" if m.file is None else str(m.file))
+        self.axis_point.setText(text_of(m.axis_point))
+        self.axis_dir.setText(text_of(m.axis_dir))
+        self.r_nonwind.setText(text_of(m.r_nonwind))
+        self.nonwind_range.setText(text_of(m.nonwind_range))
+        self.mesh_size.setValue(m.mesh_size)
+        self.tow_width.setValue(session.material.tow_width)
+        self.tow_thickness.setValue(session.material.tow_thickness)
+        self.mu_mandrel.setValue(session.material.mu[0])
+        self.mu_tow.setValue(session.material.mu[1])
+        for name, text in session.machine_texts().items():
+            self.machine_fields[name].setText(text)
+        self.summary.setText("")
+        self._loading = False
+        self.clear_errors()
+
+    def apply(self):
+        from digital_thread.planning.session import Mandrel, Material, numbers
+
+        session, file = self.session, self.mandrel_file.text().strip()
+        r_nonwind = numbers(self.r_nonwind.text(), "mandrel.r_nonwind", 1)
+        session.mandrel = Mandrel(
+            Path(file) if file else None,
+            numbers(self.axis_point.text(), "mandrel.axis_point", 3),
+            numbers(self.axis_dir.text(), "mandrel.axis_dir", 3),
+            r_nonwind and r_nonwind[0],
+            numbers(self.nonwind_range.text(), "mandrel.nonwind_range", 2),
+            self.mesh_size.value(),
+        )
+        session.material = Material(
+            self.tow_width.value(),
+            self.tow_thickness.value(),
+            (self.mu_mandrel.value(), self.mu_tow.value()),
+        )
+        if self.machine_fields:
+            session.set_machine_texts(
+                {k: e.text() for k, e in self.machine_fields.items()}
+            )
+
+    def build(self):
+        """Build the surface (or load it from the cache) in the background."""
+        if not self.window.apply_pages():
+            return
+        session = self.session
+        self.start_job(lambda job: session.surface(), self.built, "Building ...")
+
+    def built(self, surface):
+        self.status.setText("Surface ready (cached in the plan folder).")
+        self.summary.setText(surface.summary())
+
+
+class PlanPage(SessionPage):
+    """Plan: plies or waypoints, a mesh for picking, Plan with progress and
+    Cancel, the summary."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.mode = QComboBox()
+        self.mode.addItem("Plies", "plies")
+        self.mode.addItem("Waypoints", "waypoints")
+        self.mode.currentIndexChanged.connect(self.mode_changed)
+        # Plies: the start point and the ply table.
+        self.start = QLineEdit()
+        self.start.setPlaceholderText("x, y, z (mm), or picked on the mesh")
+        self.start.editingFinished.connect(self.changed)
+        self.plies = QTableWidget(0, len(PLY_HEADERS))
+        self.plies.setHorizontalHeaderLabels(PLY_HEADERS)
+        self.plies.itemChanged.connect(self.changed)
+        plies = QWidget()
+        column = QVBoxLayout(plies)
+        start = QFormLayout()
+        start.addRow("Start point", self.start)
+        column.addLayout(start)
+        column.addWidget(self.plies)
+        column.addLayout(
+            table_buttons(("Add ply", self.add_ply), ("Delete ply", self.delete_ply))
+        )
+        # Waypoints: the table.
+        self.waypoints = QTableWidget(0, len(WAYPOINT_HEADERS))
+        self.waypoints.setHorizontalHeaderLabels(WAYPOINT_HEADERS)
+        self.waypoints.itemChanged.connect(self.changed)
+        waypoints = QWidget()
+        column = QVBoxLayout(waypoints)
+        column.addWidget(self.waypoints)
+        column.addLayout(
+            table_buttons(
+                ("Add", self.add_waypoint),
+                ("Delete", self.delete_waypoint),
+                ("Up", lambda: self.move_waypoint(-1)),
+                ("Down", lambda: self.move_waypoint(1)),
+                ("Load CSV ...", self.load_csv),
+                ("Save CSV ...", self.save_csv),
+            )
+        )
+        self.tables = QStackedWidget()
+        self.tables.addWidget(plies)
+        self.tables.addWidget(waypoints)
+        mode = QFormLayout()
+        mode.addRow("Mode", self.mode)
+        inputs = QVBoxLayout(self.inputs)
+        inputs.setContentsMargins(0, 0, 0, 0)
+        inputs.addLayout(mode)
+        inputs.addWidget(self.tables)
+        self.fields = {
+            "mode": self.mode,
+            "start": self.start,
+            "plies": self.plies,
+            "waypoints": self.waypoints,
+            **dict.fromkeys(("X", "Y", "Z", "turnaround"), self.waypoints),
+        }
+        # Plan, progress and Cancel, the summary.
+        window.plan_button.clicked.connect(self.plan)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setMinimumHeight(64)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel)
+        self.progress = QProgressBar()
+        self.progress_text = QLabel()
+        self.summary = QPlainTextEdit()
+        self.summary.setReadOnly(True)
+        buttons = QHBoxLayout()
+        buttons.addWidget(window.plan_button, stretch=1)
+        buttons.addWidget(self.cancel_button)
+        left = QVBoxLayout()
+        left.addWidget(self.inputs, stretch=2)
+        left.addLayout(buttons)
+        left.addWidget(self.progress)
+        left.addWidget(self.progress_text)
+        left.addWidget(self.status)
+        left.addWidget(self.summary, stretch=1)
+        # The mesh for picking, created on demand.
+        self.plotter = None
+        self.mesh_button = QPushButton("Show mesh for picking")
+        self.mesh_button.clicked.connect(self.show_mesh)
+        self.viewer = QVBoxLayout()
+        self.viewer.addWidget(self.mesh_button)
+        self.viewer.addWidget(
+            QLabel(
+                "Right-click the mesh: fills the start point (plies) or the "
+                "selected waypoint row, snapped to the surface."
+            )
+        )
+        layout = QHBoxLayout(self)
+        layout.addLayout(left, stretch=1)
+        layout.addLayout(self.viewer, stretch=1)
+
+    # Fields -------------------------------------------------------------------
+
+    def load(self, session):
+        from digital_thread.planning.session import PLY_COLUMNS, ply_texts, text_of
+
+        self._loading = True
+        self.mode.setCurrentIndex(self.mode.findData(session.mode))
+        self.tables.setCurrentIndex(self.mode.currentIndex())
+        self.start.setText(text_of(session.start))
+        self.plies.blockSignals(True)
+        self.plies.setRowCount(0)
+        for ply in session.plies:
+            texts = ply_texts(ply)
+            self._set_row(self.plies, None, [texts[c] for c in PLY_COLUMNS])
+        self.plies.blockSignals(False)
+        self._load_waypoints(session.waypoints)
+        plan = session.load_plan()
+        self.summary.setPlainText("" if plan is None else plan.summary())
+        self._loading = False
+        self.clear_errors()
+
+    def _load_waypoints(self, rows):
+        from digital_thread.planning.session import text_of
+
+        self.waypoints.blockSignals(True)
+        self.waypoints.setRowCount(0)
+        for r in rows:
+            texts = [text_of(float(v)) for v in (r.x, r.y, r.z)]
+            self._set_row(self.waypoints, None, [*texts, r.turnaround, str(r.wraps)])
+        self.waypoints.blockSignals(False)
+
+    @staticmethod
+    def _set_row(table, row, values):
+        """Fill a table row (None: a new last row); a bool is a checkbox."""
+        if row is None:
+            row = table.rowCount()
+            table.insertRow(row)
+        for column, value in enumerate(values):
+            if isinstance(value, bool):
+                item = QTableWidgetItem()
+                item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                )
+                item.setCheckState(
+                    Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
+                )
+            else:
+                item = QTableWidgetItem(value)
+            table.setItem(row, column, item)
+        return row
+
+    def apply(self):
+        from digital_thread.planning.session import (
+            PLY_COLUMNS,
+            numbers,
+            ply_from_texts,
+            waypoint_from_texts,
+        )
+
+        session = self.session
+        session.mode = self.mode.currentData()
+        start = numbers(self.start.text(), "start", 3)
+        session.start = list(start) if start else None
+        session.plies = [
+            ply_from_texts(
+                {c: cell_text(self.plies, i, j) for j, c in enumerate(PLY_COLUMNS)}, i
+            )
+            for i in range(self.plies.rowCount())
+        ]
+        table = self.waypoints
+
+        def texts(i):
+            checked = table.item(i, 3).checkState() == Qt.CheckState.Checked
+            return {
+                "X": cell_text(table, i, 0),
+                "Y": cell_text(table, i, 1),
+                "Z": cell_text(table, i, 2),
+                "turnaround": "true" if checked else "false",
+                "wraps": cell_text(table, i, 4),
+            }
+
+        session.waypoints = [
+            waypoint_from_texts(texts(i), i) for i in range(table.rowCount())
+        ]
+
+    def clear_errors(self):
+        super().clear_errors()
+        for table in (self.plies, self.waypoints):
+            mark_cells(table, all_cells(table))
+
+    def mark_error(self, error):
+        from digital_thread.planning.session import PLY_COLUMNS
+
+        key, row = getattr(error, "key", None), getattr(error, "row", None)
+        if row is not None:
+            cells = [(row, c) for c in range(self.waypoints.columnCount())]
+            mark_cells(self.waypoints, cells, error)
+        elif key and (found := re.match(r"plies\[(\d+)\](?:\.(\w+))?", key)):
+            ply, name = int(found[1]), found[2]
+            columns = [PLY_COLUMNS.index(name)] if name in PLY_COLUMNS else range(6)
+            mark_cells(self.plies, [(ply, c) for c in columns], error)
+        else:
+            return super().mark_error(error)
+        self.status.setText(f"Error: {error}")
+        return True
+
+    def mode_changed(self, index):
+        self.tables.setCurrentIndex(index)
+        self.changed()
+
+    # Tables -------------------------------------------------------------------
+
+    def add_ply(self):
+        self._set_row(self.plies, None, ["helical", "45", "", "", "", ""])
+        self.changed()
+
+    def delete_ply(self):
+        if self.plies.currentRow() >= 0:
+            self.plies.removeRow(self.plies.currentRow())
+            self.changed()
+
+    def add_waypoint(self):
+        """A new row after the selected one (0, 0, 0 until typed or picked)."""
+        row = self.waypoints.currentRow() + 1 or self.waypoints.rowCount()
+        self.waypoints.blockSignals(True)
+        self.waypoints.insertRow(row)
+        self._set_row(self.waypoints, row, ["0", "0", "0", False, "0"])
+        self.waypoints.blockSignals(False)
+        self.waypoints.setCurrentCell(row, 0)
+        self.changed()
+        return row
+
+    def delete_waypoint(self):
+        if self.waypoints.currentRow() >= 0:
+            self.waypoints.removeRow(self.waypoints.currentRow())
+            self.changed()
+
+    def move_waypoint(self, step):
+        """Move the selected row up (-1) or down (+1)."""
+        i = self.waypoints.currentRow()
+        if not self.session.move_waypoint(i, step):
+            return
+        self._load_waypoints(self.session.waypoints)
+        self.waypoints.setCurrentCell(i + step, 0)
+        self.changed()
+
+    @reported
+    def load_csv(self, file=None):
+        if file is None:
+            file, _ = QFileDialog.getOpenFileName(
+                self, "Load waypoints", "", "CSV (*.csv)"
+            )
+        if file:
+            self.session.load_waypoints(file)
+            self._load_waypoints(self.session.waypoints)
+            self.changed()
+
+    @reported
+    def save_csv(self, file=None):
+        if file is None:
+            file, _ = QFileDialog.getSaveFileName(
+                self, "Save waypoints", "", "CSV (*.csv)"
+            )
+        if file and self.window.apply_pages():
+            self.session.save_waypoints(file)
+            self.status.setText(f"Saved {Path(file).name}")
+
+    # Mesh picking ---------------------------------------------------------------
+
+    @reported
+    def show_mesh(self):
+        """The winding surface in a small viewer; right-click picks a point."""
+        from pyvistaqt import QtInteractor
+
+        from digital_thread.planning.viewer import _surface_mesh
+
+        if self.session is None:
+            raise ValueError("open a plan folder first")
+        surface = self.session.surface()
+        if self.plotter is None:
+            self.plotter = QtInteractor(self)
+            self.viewer.insertWidget(1, self.plotter, stretch=1)
+            self.plotter.enable_surface_point_picking(
+                self.picked, show_message=False, show_point=False
+            )
+        self.plotter.add_mesh(
+            _surface_mesh(surface), color="lightgrey", show_edges=True, name="mesh"
+        )
+        self.plotter.reset_camera()
+
+    @reported
+    def picked(self, point):
+        """Fill the start point (plies) or the selected waypoint row (a new one
+        without a selection) with the surface point nearest to `point`."""
+        from digital_thread.planning.session import text_of
+
+        snapped = self.session.snap(point)
+        if self.mode.currentData() == "plies":
+            self.start.setText(text_of(snapped))
+        else:
+            row = self.waypoints.currentRow()
+            if row < 0:
+                row = self.add_waypoint()
+            self.waypoints.blockSignals(True)
+            for column, value in enumerate(snapped):
+                self.waypoints.setItem(row, column, QTableWidgetItem(text_of(value)))
+            self.waypoints.blockSignals(False)
+        self.changed()
+
+    # Plan ---------------------------------------------------------------------
+
+    def plan(self):
+        """Plan in the background with progress and Cancel."""
+        if not self.window.apply_pages():
+            return
+        session = self.session
+        job = self.start_job(
+            lambda job: session.plan(job.progress, lambda: job.cancelled),
+            self.planned,
+            "Planning ...",
+        )
+        job.progressed.connect(self.progressed)
+        self.progress.setValue(0)
+        self.progress_text.setText("")
+        self.cancel_button.setEnabled(True)
+
+    def cancel(self):
+        if self.job is not None:
+            self.job.cancelled = True
+            self.status.setText("Cancelling ...")
+
+    def progressed(self, done, total, text):
+        self.progress.setMaximum(total)
+        self.progress.setValue(done)
+        self.progress_text.setText(f"{done} of {total} parts laid ({text})")
+
+    def planned(self, plan):
+        self.cancel_button.setEnabled(False)
+        self.status.setText("Planned: plan.npz written.")
+        self.summary.setPlainText(plan.summary())
+
+    def job_failed(self, error):
+        from digital_thread.planning.session import Cancelled
+
+        self.cancel_button.setEnabled(False)
+        if isinstance(error, Cancelled):
+            self.status.setText("Cancelled: nothing written.")
+            return
+        super().job_failed(error)
+        self.status.setText(f"Error: {error}")
+
+
+class SimulatePage(SessionPage):
+    """Simulate: the plan and its machine path in one embedded viewer, the slider
+    stepping through circuits or program moves; the summary with the P7 flags;
+    Write program. The machine path is computed in the background."""
+
+    MOVES = "moves"
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.viewer = None  # the P8a Viewer on a QtInteractor, after Simulate
+        self.plotter = None
+        self.steps = {}  # "circuits" / MOVES -> the viewer's steps
+        window.simulate_button.clicked.connect(self.simulate)
+        window.program_button.clicked.connect(self.write_program)
+        self.stepping = QComboBox()
+        self.stepping.addItem("Circuits", "circuits")
+        self.stepping.addItem("Program moves", self.MOVES)
+        self.stepping.setCurrentIndex(1)
+        self.stepping.currentIndexChanged.connect(self.stepping_changed)
+        self.summary = QPlainTextEdit()
+        self.summary.setReadOnly(True)
+        form = QFormLayout()
+        form.addRow("Slider steps", self.stepping)
+        left = QVBoxLayout()
+        left.addWidget(window.simulate_button)
+        left.addLayout(form)
+        left.addWidget(self.status)
+        left.addWidget(self.summary, stretch=1)
+        left.addWidget(window.program_button)
+        self.view = QVBoxLayout()
+        self.view.addWidget(QLabel("Simulate shows the plan and the machine path."))
+        layout = QHBoxLayout(self)
+        layout.addLayout(left, stretch=1)
+        layout.addLayout(self.view, stretch=2)
+
+    def load(self, session):
+        """A new project: the old scene is dropped."""
+        self.drop_viewer()
+        self.summary.setPlainText("")
+        self.status.setText("")
+
+    def apply(self):
+        pass  # no inputs
+
+    def drop_viewer(self):
+        if self.plotter is not None:
+            self.view.removeWidget(self.plotter)
+            self.plotter.close()
+            self.plotter.deleteLater()
+        self.viewer = self.plotter = None
+        self.steps = {}
+
+    def simulate(self):
+        """Compute the machine path in the background, then show the scene."""
+        if not self.window.apply_pages():
+            return
+        session = self.session
+        self.start_job(
+            lambda job: session.machine_path(),
+            self.show_scene,
+            "Computing the machine path ...",
+        )
+
+    def show_scene(self, machine_path):
+        """The plan (circuits) and the machine path (moves) in one viewer."""
+        from pyvistaqt import QtInteractor
+
+        from digital_thread.planning.plies import Plan
+        from digital_thread.planning.viewer import Viewer
+        from digital_thread.planning.viewer_layers import (
+            add_machine_path,
+            add_plan,
+            add_waypoints,
+        )
+
+        self.drop_viewer()
+        session = self.session
+        plan = session.load_plan()
+        self.plotter = QtInteractor(self)
+        self.view.addWidget(self.plotter, stretch=1)
+        viewer = Viewer(
+            session.surface(), machine=session.machine, plotter=self.plotter
+        )
+        if isinstance(plan, Plan):
+            add_plan(viewer, plan)
+        else:  # a waypoint path: the slider steps along its points
+            add_waypoints(viewer, plan, "plan")
+        self.steps["circuits"] = viewer.take_steps()
+        add_machine_path(viewer, machine_path)
+        self.steps[self.MOVES] = viewer.take_steps()
+        self.viewer = viewer
+        self.stepping_changed()
+        viewer.plotter.camera_position = "iso"
+        self.summary.setPlainText(f"{plan.summary()}\n\n{machine_path.summary()}")
+        self.status.setText("Simulated: step with the slider or the Left/Right keys.")
+
+    def stepping_changed(self, *_):
+        """The slider steps through circuits or program moves."""
+        if self.viewer is not None:
+            self.viewer.use_steps(self.steps[self.stepping.currentData()])
+
+    def write_program(self):
+        """Write winding.src in the background (with the machine path)."""
+        if not self.window.apply_pages():
+            return
+        session = self.session
+        self.start_job(
+            lambda job: session.write_program(), self.written, "Writing the program ..."
+        )
+
+    def written(self, file):
+        self.status.setText(f"Program written: {file}")
+
+
 class MainWindow(QMainWindow):
+    """The guided window: a step bar above a page per step (notebook 02, P8b)."""
+
     def __init__(self, camera, store=None, share=None, spool=None):
         """`share` selects the capture role (section 8): runs are recorded into
         `spool` and handed over to the processing station through `share`."""
         super().__init__()
-        self.setWindowTitle("Tow monitoring")
+        self.setWindowTitle("Digital thread")
+        self.session = None  # the open project (PlanSession), None before
         self.camera = camera
         self.store = store or QSettings("UniSQ", "DigitalThread")
         self.share = Path(share) if share is not None else None
@@ -1000,7 +1795,7 @@ class MainWindow(QMainWindow):
             self.banner_timer.timeout.connect(self.show_liveness)
             self.banner_timer.start(BANNER_REFRESH_MS)
             self.resume_spooled_runs()
-        self.tabs = QTabWidget()
+        self.monitor = QTabWidget()  # the Monitor step
         self.preview = PreviewTab(self)
         self.calibration = CalibrationTab(self)
         self.record = RecordTab(self)
@@ -1009,12 +1804,27 @@ class MainWindow(QMainWindow):
             (self.preview, "Preview"),
             (self.calibration, "Calibration"),
             (self.record, "Record"),
-            (self.results, "Results"),
         ):
-            self.tabs.addTab(widget, name)
-        self.close_button = QPushButton("Close")  # the touchscreen has no title bar
-        self.close_button.clicked.connect(self.close)
-        self.tabs.setCornerWidget(self.close_button)
+            self.monitor.addTab(widget, name)
+        # The step functions, enabled from available().
+        self.surface_button = touch_button("Build surface")
+        self.plan_button = touch_button("Plan")
+        self.simulate_button = touch_button("Simulate")
+        self.program_button = touch_button("Write program")
+        self.import_page = ImportPage(self)
+        self.plan_page = PlanPage(self)
+        self.simulate_page = SimulatePage(self)
+        self.pages = QStackedWidget()
+        for page in (
+            self.import_page,
+            self.plan_page,
+            self.simulate_page,
+            self.monitor,
+            self.results,
+        ):
+            self.pages.addWidget(page)
+        self._build_step_bar()
+        self._build_menu()
         self.camera_banner = QLabel()
         self.camera_banner.setStyleSheet("background: #c62828; color: white;")
         self.camera_banner.setMinimumHeight(40)
@@ -1025,22 +1835,204 @@ class MainWindow(QMainWindow):
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.camera_banner)
         column.addWidget(self.offline_banner)
-        column.addWidget(self.tabs, stretch=1)
+        column.addLayout(self.step_bar)
+        column.addWidget(self.pages, stretch=1)
         self.setCentralWidget(central)
         self.grabber = Grabber(camera, self.preview.pin_input.currentData())
         self.grabber.frame.connect(self.on_frame)
         self.grabber.lost.connect(self.camera_lost)
         self.grabber.start()
         self._processing = None
+        self.go_to(0)
+
+    # Step bar and pages ---------------------------------------------------------
+
+    def _build_step_bar(self):
+        self.step_buttons = QButtonGroup(self)
+        self.step_bar = QHBoxLayout()
+        self.back_button = QPushButton("< Back")
+        self.next_button = QPushButton("Next >")
+        self.back_button.clicked.connect(lambda: self.go_to(self.step_index() - 1))
+        self.next_button.clicked.connect(lambda: self.go_to(self.step_index() + 1))
+        self.step_bar.addWidget(self.back_button)
+        for i, name in enumerate(STEPS):
+            button = QPushButton(name)
+            button.setCheckable(True)
+            button.setMinimumHeight(48)
+            self.step_buttons.addButton(button, i)
+            self.step_bar.addWidget(button, stretch=1)
+        self.step_buttons.idClicked.connect(self.go_to)
+        self.step_bar.addWidget(self.next_button)
+        self.close_button = QPushButton("Close")  # the touchscreen has no title bar
+        self.close_button.clicked.connect(self.close)
+        self.step_bar.addWidget(self.close_button)
+
+    def _build_menu(self):
+        menu = self.menuBar().addMenu("&File")
+        for text, slot in (
+            ("&Open plan folder ...", self.choose_project),
+            ("&Save", self.save_project),
+            ("Save &as ...", self.choose_save_as),
+        ):
+            menu.addAction(text).triggered.connect(slot)
+
+    def step_names(self):
+        return list(STEPS)
 
     def tab_names(self):
-        return [self.tabs.tabText(i) for i in range(self.tabs.count())]
+        """The sub-tabs of the Monitor step."""
+        return [self.monitor.tabText(i) for i in range(self.monitor.count())]
+
+    def step_index(self):
+        return self.pages.currentIndex()
+
+    def current_step(self):
+        return STEPS[self.step_index()]
+
+    def go_to(self, index):
+        """Show step `index` (clamped); every step is always reachable."""
+        index = max(0, min(index, len(STEPS) - 1))
+        self.pages.setCurrentIndex(index)
+        self.step_buttons.button(index).setChecked(True)
+        self.back_button.setEnabled(index > 0)
+        self.next_button.setEnabled(index < len(STEPS) - 1)
+        self.update_steps()
+
+    def current_page(self):
+        """The visible page; within Monitor its sub-tab."""
+        page = self.pages.currentWidget()
+        return self.monitor.currentWidget() if page is self.monitor else page
+
+    def show_page(self, widget):
+        """Show a page, also a Monitor sub-tab."""
+        if self.monitor.indexOf(widget) >= 0:
+            self.monitor.setCurrentWidget(widget)
+            widget = self.monitor
+        self.go_to(self.pages.indexOf(widget))
+
+    def ticked(self):
+        """The steps whose outputs exist."""
+        return [
+            name
+            for i, name in enumerate(STEPS)
+            if self.step_buttons.button(i).text().startswith(TICK)
+        ]
+
+    def update_steps(self):
+        """Ticks from the project's outputs; functions enabled or disabled with a
+        tooltip naming the missing data."""
+        session = self.session
+        if session is None:
+            missing = dict.fromkeys(
+                ("surface", "plan", "machine_path", "write_program", "results"),
+                NO_PROJECT,
+            )
+            done = [False] * len(STEPS)
+        else:
+            missing = session.available()
+            done = list(session.done().values())  # in the order of STEPS
+        for i, name in enumerate(STEPS):
+            self.step_buttons.button(i).setText(TICK * done[i] + name)
+        busy = any(page.busy() for page in self.session_pages())  # a job runs
+        for button, key in (
+            (self.surface_button, "surface"),
+            (self.plan_button, "plan"),
+            (self.simulate_button, "machine_path"),
+            (self.program_button, "write_program"),
+        ):
+            button.setEnabled(not missing[key] and not busy)
+            button.setToolTip(
+                "Needs: " + ", ".join(missing[key]) if missing[key] else ""
+            )
+        self.import_page.inputs.setEnabled(not busy)
+        self.plan_page.inputs.setEnabled(not busy)
+        if self.share is None:
+            self.results.list_project_runs(session)
+
+    # Project ----------------------------------------------------------------------
+
+    def open_project(self, folder):
+        """Open a plan folder as the project."""
+        from digital_thread.planning.session import PlanSession
+
+        self.session = PlanSession(Path(folder))
+        self._project_changed()
+
+    def save_project(self):
+        if self.session is None:
+            self.choose_save_as()
+            return
+        if self.apply_pages():
+            self.session.save()
+        self.update_steps()
+
+    def save_project_as(self, folder):
+        """Save the project into another plan folder, which becomes the project."""
+        if self.session is None:
+            from digital_thread.planning.session import PlanSession
+
+            self.session = PlanSession(Path(folder))
+            if self.apply_pages():  # what was typed before the project
+                self.session.save()
+        elif self.apply_pages():
+            self.session.save_as(Path(folder))
+        self._project_changed()
+
+    def session_pages(self):
+        return self.import_page, self.plan_page, self.simulate_page
+
+    def apply_pages(self):
+        """Set the project from the Import and Plan fields; False, with the error
+        shown at its field, when an input is wrong."""
+        if self.session is None:
+            return False
+        for page in (self.import_page, self.plan_page):
+            page.clear_errors()
+        for page in (self.import_page, self.plan_page):
+            try:
+                page.apply()
+            except ValueError as error:
+                self.show_input_error(error)
+                return False
+        return True
+
+    def show_input_error(self, error):
+        """Show an input error at its field or row on its page; False if the
+        error names no field."""
+        return any(
+            page.mark_error(error) for page in (self.import_page, self.plan_page)
+        )
+
+    def choose_project(self):
+        folder = QFileDialog.getExistingDirectory(self, "Open plan folder")
+        if folder:
+            self._guarded(self.open_project, folder)
+
+    def choose_save_as(self):
+        folder = QFileDialog.getExistingDirectory(self, "Save plan folder as")
+        if folder:
+            self._guarded(self.save_project_as, folder)
+
+    def _guarded(self, action, folder):
+        try:
+            action(folder)
+        except (ValueError, OSError) as error:
+            QMessageBox.critical(self, "Plan folder", str(error))
+
+    def _project_changed(self):
+        self.setWindowTitle(f"Digital thread - {self.session.folder.name}")
+        self.import_page.load(self.session)
+        self.plan_page.load(self.session)
+        self.simulate_page.load(self.session)
+        self.update_steps()
+
+    # Camera -------------------------------------------------------------------------
 
     def on_frame(self, raw, timestamp_s, generation):
         try:
             if not self.grabber.current(generation):
                 return  # grabbed before the last trigger switch
-            if self.tabs.currentWidget() is self.preview:
+            if self.current_page() is self.preview:
                 self.preview.show_frame(raw)
             self.record.on_frame(raw, timestamp_s)
             self.calibration.on_frame(raw, timestamp_s)
@@ -1119,13 +2111,18 @@ class MainWindow(QMainWindow):
             return
         self.record.status.setText(self.record.status.text() + " done.")
         self.results.open(result)
-        self.tabs.setCurrentWidget(self.results)
+        self.show_page(self.results)
 
     def closeEvent(self, event):
         if self.record.active():
             QMessageBox.warning(self, "Close", "Stop the recording first.")
             event.ignore()
             return
+        for page in self.session_pages():
+            if page.job is not None:
+                page.job.cancelled = True
+                page.job.wait()
+        self.simulate_page.drop_viewer()
         if self.mirror_thread is not None:
             self.mirror_thread.stop()
         self.grabber.stop()
@@ -1135,16 +2132,17 @@ class MainWindow(QMainWindow):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Tow monitoring app.")
+    """The guided app on the workstation; the capture role (section 8) stays
+    reachable through hidden options for the Pi added later."""
+    parser = argparse.ArgumentParser(description="Guided winding app.")
+    parser.add_argument("--project", help="plan folder opened at the start")
     parser.add_argument("--replay", help="run folder served by a replay camera")
     parser.add_argument(
         "--speed", type=float, default=1.0, help="replay speed-up (1: nominal period)"
     )
-    parser.add_argument(
-        "--role", choices=["capture"], help="capture station (section 8)"
-    )
-    parser.add_argument("--share", help="shared folder (capture role)")
-    parser.add_argument("--spool", help="local spool folder (capture role)")
+    parser.add_argument("--role", choices=["capture"], help=argparse.SUPPRESS)
+    parser.add_argument("--share", help=argparse.SUPPRESS)  # capture role
+    parser.add_argument("--spool", help=argparse.SUPPRESS)  # capture role
     args = parser.parse_args(argv)
     if args.role == "capture" and not args.share:
         parser.error("--role capture needs --share")
@@ -1158,6 +2156,8 @@ def main(argv=None):
         camera = BaslerCamera()
     share = args.share if args.role == "capture" else None
     window = MainWindow(camera, share=share, spool=args.spool)
+    if args.project:
+        window.open_project(args.project)
     window.showMaximized()
     return app.exec()
 

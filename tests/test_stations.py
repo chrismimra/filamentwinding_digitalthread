@@ -72,7 +72,7 @@ def _record(app, win, run, run_id):
     tab.calibration.setText(str(run.calibration_folder))
     tab.tow_file.setText(str(run.folder / run.tow_file))
     tab.period.setValue(run.nominal_period_s)
-    win.tabs.setCurrentWidget(tab)
+    win.show_page(tab)
     tab.reference_button.click()
     _pulse(win.pin)
     _wait(app, tab.record_button.isEnabled)
@@ -104,7 +104,7 @@ def test_a_recorded_run_is_processed_and_opened(capture, processed_committed):
     assert stations.job_state(folder) == "done"
 
     _wait(app, lambda: _listed(win, "shared_run") == "done")
-    assert win.tabs.currentWidget() is win.results  # opened: recorded here
+    assert win.current_page() is win.results  # opened: recorded here
     assert win.results.viewer is not None
     rows = dataset.read_export(folder / dataset.EXPORT_FOLDER)[0]
     committed = dataset.read_export(processed_committed("cylinder")[1])[0]

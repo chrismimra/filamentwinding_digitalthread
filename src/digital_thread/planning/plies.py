@@ -23,7 +23,7 @@ from digital_thread.mapping import axis_frame
 from digital_thread.planning.analysis import section_points
 from digital_thread.planning.buildup import band_faces
 from digital_thread.planning.curvature import face_areas
-from digital_thread.planning.engine import TowPath, march
+from digital_thread.planning.engine import TowPath, checkpoint, march
 from digital_thread.planning.spine import spine_curve
 from digital_thread.planning.surface import TOW_WIDTH, Surface
 from digital_thread.planning.turnaround import ConnectorTarget, Extension
@@ -553,7 +553,7 @@ def _machine_flags(machine_path, mine):
     )
 
 
-def plan_plies(surface: Surface, winding) -> Plan:
+def plan_plies(surface: Surface, winding, progress=None, cancel=None) -> Plan:
     """The plan of the plies of `winding` (`read_winding`: a path to `winding.json`
     or the same dict) on the surface (P5 Specs); the surface is not changed.
 
@@ -587,7 +587,11 @@ def plan_plies(surface: Surface, winding) -> Plan:
     the next ply): the P4 turn at |lambda| = mu to the next ply's start course
     (`_connect`; a hoop's at its alpha at the near end of its range), its sweep of
     body angle flagged over CONNECTOR_SWEEP. A circuit, revolution or connector
-    that fails or does not return ends the plan (`Plan.failure`)."""
+    that fails or does not return ends the plan (`Plan.failure`).
+
+    `progress(done, total, text)` is called after each circuit, hoop revolution
+    and connector (done and total count all three) and `cancel()` checked there:
+    when true, `engine.Cancelled` is raised and no plan is returned."""
     winding = read_winding(winding)
     s, width = surface, winding["tow_width"]
     plies = winding["plies"]
@@ -599,6 +603,23 @@ def plan_plies(surface: Surface, winding) -> Plan:
     # The build-up record of a copy: the caller's surface keeps its own.
     bare = replace(s, thickness=s.thickness.copy(), tow_count=s.tow_count.copy())
     tows = _Tows(bare, width, winding["tow_thickness"], len(plies))
+    total = (
+        len(plies)
+        - 1
+        + sum(
+            hoop_revolutions(spine_length(curve, s.axis_dir, *ply.range), width)
+            if ply.hoop
+            else ply.circuits or circuit_count(p_max, width, ply.alpha)
+            for ply in plies
+        )
+    )
+
+    def laid(k):
+        n = tows.laid
+        text = f"ply {k + 1} of {len(plies)}: {n} of {max(n, total)} parts laid"
+        checkpoint(progress, cancel, n, max(n, total), text)
+
+    tows.step = laid
     parts, part_ply, part_circuit, joining = [], [], [], []
     per_ply = {name: np.full(len(plies), np.nan) for name in PER_PLY}
     planned = np.zeros(len(plies), dtype=np.int64)
@@ -1101,9 +1122,11 @@ class _Tows:
         self.tail_ply = 0
         self.coverage = np.zeros((plies, len(surface.faces)), dtype=np.int64)
         self.records, self.laid = [], 0
+        self.step = None  # step(ply) after each path laid (progress and cancel)
 
     def lay(self, path, ply):
-        """Record the path's tow as the ply's, but its last tow width."""
+        """Record the path's tow as the ply's, but its last tow width; then
+        `step(ply)`."""
         s, width = self.surface, self.width
         whole = band_faces(s.vertices, s.faces, path.points, width)
         arc = path.arc_length
@@ -1116,6 +1139,8 @@ class _Tows:
         self.coverage[self.tail_ply] += self.tail
         self.coverage[ply] += head
         self.tail, self.tail_ply = whole & ~head, ply
+        if self.step is not None:
+            self.step(ply)
 
     def flush(self):
         """Record the last tow width of the last path."""

@@ -31,6 +31,7 @@ from digital_thread.planning.engine import (
     TowPath,
     _resample,
     _snap,
+    checkpoint,
     friction_window,
     march,
     neighbour_faces,
@@ -479,7 +480,9 @@ def waypoint_settings(winding=None) -> dict:
     }
 
 
-def plan_waypoints(surface: Surface, csv, winding=None) -> TowPath:
+def plan_waypoints(
+    surface: Surface, csv, winding=None, progress=None, cancel=None
+) -> TowPath:
     """The waypoint path (P6) on the winding surface (bare; not changed): the
     smoothest curve (least sum of turning^2 / step, `smoothest_curve`) through the
     waypoints of the CSV (`read_waypoints`), snapped to the surface, the body
@@ -497,7 +500,10 @@ def plan_waypoints(surface: Surface, csv, winding=None) -> TowPath:
     `winding`: see `waypoint_settings`. ValueError naming the CSV row of a waypoint
     more than MAX_SNAP off the surface or in the non-wind area, of a turnaround
     waypoint first or last, or whose turn does not take its course (and see
-    `read_waypoints`)."""
+    `read_waypoints`).
+    `progress(done, total, text)` is called after each stretch's solve and after
+    its slip optimisation (total: twice the stretches) and `cancel()` checked there:
+    when true, `engine.Cancelled` is raised and no path is returned."""
     s = surface
     settings = waypoint_settings(winding)
     given, turnaround, wraps, rows = read_waypoints(csv)
@@ -588,7 +594,10 @@ def plan_waypoints(surface: Surface, csv, winding=None) -> TowPath:
     first, count = 0, 0
     growth = np.zeros(len(points) - 1)
     slip_start, slip_end, rounds, stops = 0.0, 0.0, 0, set()
-    for last in [*np.flatnonzero(turnaround), len(points) - 1]:
+    lasts = [*np.flatnonzero(turnaround), len(points) - 1]
+    for stretch_index, last in enumerate(lasts):
+        stage = partial(checkpoint, progress, cancel, total=2 * len(lasts))
+        named = f"stretch {stretch_index + 1} of {len(lasts)}"
         pieces = [
             _aimed_geodesic(
                 open_surface,
@@ -624,6 +633,7 @@ def plan_waypoints(surface: Surface, csv, winding=None) -> TowPath:
             nodes, normals, n, done = solve(nodes, fixed | pushed, direction)
             iterations += n
             converged &= done
+        stage(2 * stretch_index + 1, text=f"{named}: curve solved")
         # The slip optimisation: the waypoints and auxiliary waypoints fixed, each
         # segment at most MAX_GROWTH longer, no closer to the non-wind area.
         lengths = _segment_lengths(nodes, fixed)
@@ -644,6 +654,7 @@ def plan_waypoints(surface: Surface, csv, winding=None) -> TowPath:
         rounds += slip.rounds
         iterations += slip.iterations
         converged &= slip.converged
+        stage(2 * stretch_index + 2, text=f"{named}: slip optimised")
         clearance = min(clearance, depth(densify(nodes, DENSE)[0]).min())
         curve = _curve_rows(scene, nodes, normals)
         skip = 1 if parts else 0  # the first node ends the turn before

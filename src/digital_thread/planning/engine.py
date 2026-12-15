@@ -8,7 +8,8 @@ and the snapping of the start point, the friction, the slip flag, the turnaround
 (module `turnaround`) put together with the march, `TowPath` with its summary, its
 first samples (`TowPath.first`, `TowPath.up_to`) and paths joined into one
 (`TowPath.join`, P5), and the helpers the turnarounds and the waypoint mode share:
-`surface_spine`, `path_curvatures`, `path_flags` and `sample_frames`.
+`surface_spine`, `path_curvatures`, `path_flags` and `sample_frames`; the progress
+and cancel check of the planners (`checkpoint`, `Cancelled`, P8b).
 """
 
 from dataclasses import dataclass, fields
@@ -419,6 +420,20 @@ def trace_path(
 
 
 TURNAROUND_FIELDS = ("turnarounds", "shortfall", "unfinished")  # per turnaround
+
+
+class Cancelled(Exception):
+    """A plan stopped by its `cancel()` predicate (P8b): nothing of it is kept."""
+
+
+def checkpoint(progress, cancel, done, total, text):
+    """Report `progress(done, total, text)` and raise Cancelled when `cancel()` is
+    true (either may be None): called by the planners between circuits or
+    stretches."""
+    if progress is not None:
+        progress(done, total, text)
+    if cancel is not None and cancel():
+        raise Cancelled(f"cancelled at {text}")
 
 
 @dataclass
