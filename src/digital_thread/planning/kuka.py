@@ -22,7 +22,9 @@ of E1 and 5 mm of TCP travel.
 `program_text` and `write_program` write a P7 MachinePath as a program in the
 structure of the example (P7 Specs, Program): header, hang-up, one `;FOLD` per
 path with an absolute `LIN` to the start (no E1) and relative moves, retract and
-cut. The round trip parses them back with `read_program`.
+cut. The machine path of a P5 plan is written with one `;FOLD` per ply and one
+comment line per circuit (P5 Specs, Program). The round trip parses them back
+with `read_program`.
 """
 
 import re
@@ -30,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from digital_thread.planning.plies import CONNECTOR
 
 AXES = ("X", "Y", "Z", "A", "B", "C", "E1", "E2")
 
@@ -256,6 +260,17 @@ $ACC.CP=10
 LIN {{X {x:.3f},Y {y:.3f},Z {z:.3f},A {a:.3f},B 0.000,C 0.000,E2 {e2:.3f}}} C_DIS
 """
 
+PLY_HEADER = """;ENDFOLD
+
+;FOLD {fold}
+ACTION(#START_TENSION,{tension:g},5000,#STOPONERROR,ERROR_CODE)
+$VEL_EXTAX[1]={vel_extax:g}
+$APO.CDIS=50
+$APO.CPTP=50
+$VEL.CP={vel_cp:g}
+$ACC.CP=10
+"""
+
 RELATIVE = ("X", "Y", "Z", "A", "E2", "E1")  # the axes of a generated LIN_REL
 
 PROGRAM_FOOTER = """\
@@ -274,7 +289,7 @@ END
 """
 
 
-def program_text(machine_path, name, tension=50):
+def program_text(machine_path, name, tension=50, plan=None):
     """The KUKA program (KRL text) of a P7 MachinePath in the structure of the
     example: header (INI, TOOL and BASE 1, the hang-up LIN and HALT), one `;FOLD`
     with the spool and tension ACTIONs and the speeds of the machine path, an
@@ -282,39 +297,78 @@ def program_text(machine_path, name, tension=50):
     in the header), then one `LIN_REL {X, Y, Z, A, E2, E1} C_DIS` per line, each
     the difference of the rounded absolute positions (3 decimals; no drift), and
     the footer (stop tension, spool reset, RESET_AXIS, the retract `LIN_REL {X}`
-    by `machine.json`'s retract to the eye side, cut HALT, HomePos)."""
+    by `machine.json`'s retract to the eye side, cut HALT, HomePos).
+
+    With the P5 `plan` whose path the machine path is of (P5 Specs, Program): one
+    `;FOLD` per ply, named by its number, type and angle ("Ply 1 helical ±45°",
+    "Ply 2 hoop 88.8°"), each later one with the tension ACTION and the speeds but
+    no absolute LIN (the tow runs on, E1 too); inside it one comment line per
+    circuit (";Circuit 2 of 12"; a hoop's revolutions are its circuits) and
+    ";Connector" before the connector into the ply (its circuit 0). A line
+    belongs to the ply and circuit of the path sample it reaches. ValueError for
+    a machine path not of the plan's path."""
     m = machine_path.machine
     x, y, z, e2 = m.hang_up
     text = PROGRAM_HEADER.format(
         name=name, start=machine_path.start_body_angle, x=x, y=y, z=z, e2=e2
     )
     p = np.round(machine_path.positions(), 3) + 0.0  # no -0
+    speeds = {"vel_extax": machine_path.vel_extax, "vel_cp": machine_path.vel_cp}
+    fold = f"{name}_alpha_{np.abs(machine_path.path.alpha[0]):.0f}Deg"
+    heads = [None] * len(p)  # per line: (fold or None, comment or None)
+    if plan is not None:
+        if len(machine_path.path.points) != len(plan.ply):
+            raise ValueError("the machine path is not of this plan's path")
+        heads = _ply_heads(plan, machine_path.lines)
+        fold = heads[0][0]
     x, y, z, a, _, _, _, e2 = p[0]
     text += PATH_HEADER.format(
-        fold=f"{name}_alpha_{np.abs(machine_path.path.alpha[0]):.0f}Deg",
-        tension=tension,
-        vel_extax=machine_path.vel_extax,
-        vel_cp=machine_path.vel_cp,
-        x=x,
-        y=y,
-        z=z,
-        a=a,
-        e2=e2,
+        fold=fold, tension=tension, x=x, y=y, z=z, a=a, e2=e2, **speeds
     )
+    if heads[0] is not None and heads[0][1]:
+        # The first circuit's comment before its start (the LIN above).
+        lines = text.splitlines(keepends=True)
+        lines.insert(-1, f";{heads[0][1]}\n")
+        text = "".join(lines)
     order = [AXES.index(k) for k in RELATIVE]
-    for d in np.round(np.diff(p, axis=0)[:, order], 3) + 0.0:
+    for d, head in zip(np.round(np.diff(p, axis=0)[:, order], 3) + 0.0, heads[1:]):
+        if head is not None:
+            if head[0]:
+                text += PLY_HEADER.format(fold=head[0], tension=tension, **speeds)
+            text += f";{head[1]}\n"
         fields = ",".join(f"{k} {v:.3f}" for k, v in zip(RELATIVE, d, strict=True))
         text += f"     LIN_REL {{{fields}}} C_DIS\n"
     # The retract moves the head away from the mandrel, to the eye side.
     return text + PROGRAM_FOOTER.format(retract=m.eye_side * m.retract + 0.0)
 
 
-def write_program(machine_path, file, name, tension=50):
+def _ply_heads(plan, lines):
+    """Per program line (the path samples `lines` it reaches): None, or the new
+    fold (or None) and the comment (or None) written before it."""
+    keys = np.column_stack(
+        [plan.ply[lines], plan.circuit[lines], plan.role[lines] == CONNECTOR]
+    ).tolist()
+    heads, before = [], None
+    for key in keys:
+        k, c, joining = key
+        if key == before:
+            heads.append(None)
+            continue
+        fold = plan.ply_name(k) if before is None or k != before[0] else None
+        comment = "Connector" if joining else f"Circuit {c + 1} of {plan.circuits[k]}"
+        heads.append((fold, comment))
+        before = key
+    return heads
+
+
+def write_program(machine_path, file, name, tension=50, plan=None):
     """Write the program of `program_text` as `<name>.src` into the folder `file`
-    (or to the file `file` if it has a suffix); returns its path. ANSI text."""
+    (or to the file `file` if it has a suffix); returns its path. ANSI text. With
+    the P5 `plan` the machine path is of: one `;FOLD` per ply and one comment line
+    per circuit (`program_text`)."""
     path = Path(file)
     if not path.suffix:
         path = path / f"{name}.src"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(program_text(machine_path, name, tension), encoding="latin-1")
+    path.write_text(program_text(machine_path, name, tension, plan), encoding="latin-1")
     return path

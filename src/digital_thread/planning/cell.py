@@ -109,6 +109,18 @@ def free_fibre_length(scene, base, fibre, offset):
     return hi, solved
 
 
+def cap_free_fibre(length, solved, cap):
+    """Free fibre lengths (k,) (mm) at most `cap` (mm; None: no cap) and the mask
+    (k,) of the capped samples (P7 Specs, Kinematics, free fibre cap): where the
+    contact offset needs a longer free fibre, or is not reached (`solved` False),
+    the TCP moves along the free fibre towards the touch-down point until it is
+    `cap` long."""
+    if cap is None:
+        return length, np.zeros(len(length), dtype=bool)
+    capped = (length > cap) | ~solved
+    return np.where(capped, cap, length), capped
+
+
 def facing_direction(vertices, faces, scene, tcp):
     """Unit facing direction (k, 3): from the facing point (the TCP's closest point
     on the mesh vertices, faces) to the TCP (k, 3), the direction the contact offset
@@ -295,6 +307,7 @@ class Machine:
     contact_offset: float = 50.0  # mm: TCP from the surface along the facing normal
     tcp_height: float = 0.0  # mm: Z of the TCP in BASE 1
     retract: float = 200.0  # mm: the head moves away from the mandrel before the cut
+    max_free_fibre: float | None = 200.0  # mm: free fibre cap (None: no cap)
 
     def __post_init__(self):
         if self.e1_sign not in (-1, 1):
@@ -385,6 +398,7 @@ class MachinePath:
     short_fibre: np.ndarray  # (j,) bool: free fibre shorter than the roller radius
     fibre_hits: np.ndarray  # (j,) bool: the free fibre cuts into the surface
     unsolved: np.ndarray  # (j,) bool: no free fibre length gives the contact offset
+    capped: np.ndarray  # (j,) bool: free fibre capped (the TCP nearer than the offset)
     mandrel_speed: np.ndarray  # (j,) deg/s, NaN at line 0 or not checked
     e1_increase: np.ndarray  # (j,) bool: E1 increases within the move
 
@@ -465,6 +479,11 @@ class MachinePath:
                 f"no contact offset on {self.unsolved.sum()}"
             ),
         ]
+        if self.capped.any():
+            lines.append(
+                f"  free fibre capped at {m.max_free_fibre:g} mm on "
+                f"{self.capped.sum()} lines"
+            )
         if m.max_e1_speed is None:
             lines.append("  speed not checked (no maximum E1 speed in machine.json)")
         else:
@@ -485,13 +504,17 @@ def machine_path(
     chord_tolerance=3.0,
     vel_cp=1.0,
     vel_extax=100.0,
+    check_surfaces=None,
 ) -> MachinePath:
     """The program lines of the cell for a P3 path on `surface` (the surface it was
     planned on, bare or built up): `machine` a Machine, a `machine.json` path or None
     (the defaults; its contact offset and TCP height place the head),
     `chord_tolerance` (mm) for joining samples into moves, the speeds $VEL.CP (m/s)
-    and $VEL_EXTAX[1] (%) for the speed check. ValueError for a failed path (no
-    program is written from it)."""
+    and $VEL_EXTAX[1] (%) for the speed check. `check_surfaces`: the surfaces of
+    the checks (roller, free fibre) as (first sample, Surface) pairs in sample
+    order, each for the samples from its first one on (P5: each part of a plan on
+    the surface it was marched on, `plies.Plan.marched_on`); None: `surface`.
+    ValueError for a failed path (no program is written from it)."""
     if path.failure is not None:
         raise ValueError(f"the path failed ({path.failure}): no machine path")
     m, s = as_machine(machine), surface
@@ -502,6 +525,7 @@ def machine_path(
         path.points, path.tangents, path.normals, radius, side
     )
     length, solved = free_fibre_length(scene, base, fibre, m.contact_offset)
+    length, capped = cap_free_fibre(length, solved, m.max_free_fibre)
     tcp_step = base + length[:, None] * fibre
     facing = facing_direction(s.vertices, s.faces, scene, tcp_step)
     e1, start = mandrel_angle(
@@ -527,8 +551,18 @@ def machine_path(
     lines = join_lines(tcp, e1, path.arc_length, rho, chord_tolerance)
     # Checks per sample, with the roller axis the head reaches (back to STEP).
     roller = np.einsum("kji,kj->ki", rotation, roller_axis(yaw, e2, m.eye_side))
-    near = roller_distance(scene, tcp_step, roller, m.roller_length)
-    hits = free_fibre_hits(scene, path.points, fibre, path.normals, length)
+    checked = [(0, s)] if check_surfaces is None else list(check_surfaces)
+    ends = [first for first, _ in checked[1:]] + [len(path.points)]
+    near, hits = np.empty(len(e1)), np.empty(len(e1), dtype=bool)
+    for (first, on), last in zip(checked, ends, strict=True):
+        part = slice(first, last)
+        on_scene = scene if on is s else mesh_scene(on.vertices, on.faces)
+        near[part] = roller_distance(
+            on_scene, tcp_step[part], roller[part], m.roller_length
+        )
+        hits[part] = free_fibre_hits(
+            on_scene, path.points[part], fibre[part], path.normals[part], length[part]
+        )
     # Per line: the samples of the move ending there.
     starts = np.r_[0, lines[:-1] + 1]
     increase = np.r_[False, np.diff(e1) > 0]
@@ -555,7 +589,8 @@ def machine_path(
         roller_distance=np.minimum.reduceat(near, starts),
         short_fibre=np.logical_or.reduceat(length < radius, starts),
         fibre_hits=np.logical_or.reduceat(hits, starts),
-        unsolved=np.logical_or.reduceat(~solved, starts),
+        unsolved=np.logical_or.reduceat(~solved & ~capped, starts),
+        capped=np.logical_or.reduceat(capped, starts),
         mandrel_speed=np.r_[np.nan, speed],
         e1_increase=np.logical_or.reduceat(increase, starts),
     )

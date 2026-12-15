@@ -120,3 +120,34 @@ def banana2_circuits(banana2_surface):
 
     path = march(banana2_surface, *BANANA2_CIRCUITS, turnarounds=True)
     return banana2_surface, path, BANANA2_CIRCUITS
+
+
+# The short open cylinder of the ply tests (P5) ------------------------------------
+
+SHORT_CYLINDER = 50.0, 150.0  # mm: radius and length along +Y
+
+
+@pytest.fixture(scope="session")
+def short_cylinder(tmp_path_factory):
+    """The surface of an open cylinder about +Y (r 50, y 0 to 150, 180 facets
+    around, no non-wind area), from its STL at a 2 mm planning mesh, built once."""
+    import open3d as o3d
+
+    from digital_thread.planning import build_surface
+
+    r, length, n = *SHORT_CYLINDER, 180
+    t = np.radians(np.arange(n) * 360.0 / n)
+    rings = [
+        np.stack([r * np.cos(t), np.full(n, y), r * np.sin(t)], 1) for y in (0, length)
+    ]
+    j = np.arange(n)
+    a, b = j, (j + 1) % n
+    faces = np.concatenate([np.stack([a, a + n, b], 1), np.stack([b, a + n, b + n], 1)])
+    mesh = o3d.geometry.TriangleMesh(
+        o3d.utility.Vector3dVector(np.concatenate(rings)),
+        o3d.utility.Vector3iVector(faces),
+    )
+    mesh.compute_triangle_normals()
+    path = tmp_path_factory.mktemp("short_cylinder") / "cylinder.stl"
+    o3d.io.write_triangle_mesh(str(path), mesh)
+    return build_surface(path, ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), None, mesh_size=2)

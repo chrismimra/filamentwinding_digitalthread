@@ -15,7 +15,12 @@ import planning_reference as ref
 import pytest
 
 from digital_thread.planning import march
-from digital_thread.planning.turnaround import densify
+from digital_thread.planning.turnaround import (
+    SEARCH_TOL,
+    Attempt,
+    densify,
+    latest_start,
+)
 from digital_thread.touch_down import body_angle
 
 HALF = 6.35 / 2  # mm: half a tow width, the distance the centre line keeps
@@ -160,6 +165,26 @@ def test_cylinder_without_room_at_its_start_ends_there():
     path = march(s, [r, 398.0, 0.0], 30, 1, 100.0, turnarounds=True)
     assert path.failure == "no room to turn around"
     assert path.arc_length[-1] == 0.0 and path.points[-1, 1] == pytest.approx(398.0)
+
+
+def test_start_search_tries_the_starts_between_the_doubled_step_and_the_leg_start():
+    # The search steps back from the hit (87 mm along the leg) by 0.5, 1, 2, ... 64
+    # mm; the step of 128 mm would pass the leg's start. A synthetic leg: starts
+    # after 20 mm turn too late (their turnaround runs off the surface), those
+    # before 5 mm are not workable (their check runs into the other end), those
+    # between keep the distance. Jumping to the leg's start (P5, the 8th circuit
+    # of the geodesic ply) found none; halfway to it finds the window.
+    tried = []
+
+    def attempt(s):
+        tried.append(s)
+        if s > 20.0:
+            return Attempt(None, "surface edge", 0.1, finished=False)
+        return Attempt(None, None, 4.0 if s >= 5.0 else 0.1, finished=True)
+
+    s, kept = latest_start(attempt, 87.0, HALF)
+    assert 20.0 - SEARCH_TOL <= s <= 20.0 and kept.closest == 4.0
+    assert 0.0 not in tried and min(tried) == pytest.approx(23.0 / 2)
 
 
 def test_path_ending_in_a_turnaround_marks_it_unfinished():

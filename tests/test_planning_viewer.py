@@ -590,6 +590,19 @@ def test_machine_path_flags_show_on_the_part():
     v.plotter.close()
 
 
+def test_capped_free_fibre_shows_on_the_part():
+    s = surface("cylinder", None, 5.0)
+    # At 17 deg the free fibre would be 226 mm: capped at 200 mm on every line.
+    mp = machine_path(march(s, [50.0, 10.0, 0.0], 17, 1, 200.0), s)
+    assert mp.capped.all() and not mp.collision.any() and not mp.yaw_limit.any()
+    v = Viewer(s, off_screen=True)
+    add_machine_path(v, mp)
+    markers = [_data(a) for a in v.layers["machine flags"].actors]
+    assert len(markers) == 1
+    np.testing.assert_allclose(markers[0].points, mp.path.points[mp.lines], atol=1e-4)
+    v.plotter.close()
+
+
 def test_machine_path_outlines_its_turnarounds_as_it_lays_them():
     # A path with turnarounds (P4) played as a program: its turnarounds outlined
     # (as for add_path) up to the touch-down point, with the non-wind boundary.

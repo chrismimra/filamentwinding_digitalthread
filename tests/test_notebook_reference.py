@@ -23,11 +23,13 @@ from digital_thread import (
     tow_matching,
 )
 from digital_thread.geometry import mesh_scene
+from digital_thread.mapping import axis_frame
 from digital_thread.planning import (
     analysis,
     buildup,
     curvature,
     engine,
+    plies,
     spine,
     turnaround,
 )
@@ -516,8 +518,52 @@ def test_turnarounds_match_notebook():
         for a, b in zip(ours.rows, theirs.rows, strict=True):
             np.testing.assert_array_equal(a, b)
         assert ours.ended == theirs.ended
-        for name in ("start_end_arcs", "shortfall", "unfinished"):
+        for name in ("start_end_arcs", "shortfall", "unfinished", "held_arcs"):
             np.testing.assert_array_equal(getattr(ours, name), getattr(theirs, name))
+        # The landing extension (P5): the first turnaround (returning at -1) holds
+        # 90 deg for 20 mm.
+        extended = []
+        for get, run in ((engine.__dict__, turnaround.__dict__), (namespace, nb)):
+            trace = partial(
+                get["trace_path"],
+                s.vertices,
+                s.faces,
+                s.face_normals,
+                get["neighbour_faces"](s.faces),
+                s.nonwind,
+            )
+            tangent = get["spine_tangent"](centroid[None], *spine_args)[0]
+            direction = get["path_direction"](tangent, s.face_normals[face], 25, 1)
+            target, legs = run["mirrored_course"](s.face_normals, spine_args), None
+            if priority == "angle":
+                target = run["set_course"](25)
+                legs = run["angle_legs"](25, mesh, spine_args, curvatures, *friction)
+            hold = run["angle_legs"](90.0, mesh, spine_args, curvatures, *friction)
+            steering = run["hold_turnaround"](
+                target, s.face_normals, spine_args, curvatures, *friction, hold
+            )
+            extended.append(
+                run["trace_turnarounds"](
+                    trace,
+                    steering,
+                    run["boundary_clearance"](boundaries[0]),
+                    3.175,
+                    (centroid, face, direction),
+                    1000.0,
+                    1,
+                    legs,
+                    (s.axis_point, s.axis_dir),
+                    run["Extension"](-1, 20.0),
+                )
+            )
+        ours, theirs = extended
+        for a, b in zip(ours.rows, theirs.rows, strict=True):
+            np.testing.assert_array_equal(a, b)
+        for name in ("start_end_arcs", "shortfall", "unfinished", "held_arcs"):
+            np.testing.assert_array_equal(getattr(ours, name), getattr(theirs, name))
+        held = ours.held_arcs
+        assert np.diff(held[0]) == pytest.approx(20.0) and np.isnan(held[1]).all()
+        assert ours.start_end_arcs[0, 0] < held[0, 0] < ours.start_end_arcs[0, 1]
     # A leg that reverses on its own: where, and not before it has come a width.
     y = np.r_[0:20:0.5, 20:0:-0.5][:, None] * [0.0, 1.0, 0.0]
     for args in (
@@ -528,6 +574,117 @@ def test_turnarounds_match_notebook():
     assert turnaround.reversal(y, (np.zeros(3), np.eye(3)[1]), 1, 6.35) == (40, 53)
     names = ("SEARCH_TOL", "PIECE", "DENSE", "BOUNDARY_STEP", "NO_ROOM")
     assert [getattr(turnaround, n) for n in names] == [nb[n] for n in names]
+
+
+def test_ply_mode_matches_notebook():
+    namespace = notebook_cell("# Spine", PLANNING)
+    namespace.update(notebook_cell("# Windability", PLANNING))
+    namespace = notebook_cell("# Concave regions", PLANNING, namespace)
+    nb = notebook_cell("# Ply mode:", PLANNING, namespace)
+    for args in ((6.35, 30.0), (6.35, 0.0), (5.0, 72.5)):
+        assert plies.band_width(*args) == nb["band_width"](*args)
+    for args in ((314.15, 6.35, 30.0), (100.0, 10.0, 0.0), (99.0, 3.0, 60.0)):
+        assert plies.circuit_count(*args) == nb["circuit_count"](*args)
+    assert plies.circuit_count(100.0, 10.0, 0.0) == 10  # whole: not 11
+    vertices, faces = ref.load("torus").mesh()
+    rng = np.random.default_rng(31)
+    point, direction = np.array([1.0, -2.0, 3.0]), np.array([0.02, 1.0, -0.03])
+    a, e1, e2 = axis_frame(direction)
+    for station in (100.0, 200.0, 333.3):
+        args = (vertices, faces, point, direction, station)
+        assert plies.section_perimeter(*args) == nb["section_perimeter"](*args)
+        # Points on the section (3D), its centroid as the centre.
+        flat = analysis.section_points(vertices, faces, point, a, station)[0]
+        on = point + station * a + flat[:, :1] * e1 + flat[:, 1:] * e2
+        centre, origin = on.mean(axis=0), on[rng.integers(len(on))]
+        points = on[rng.choice(len(on), 20)]
+        ours = plies.section_positions(*args, centre, origin, points)
+        theirs = nb["section_positions"](*args, centre, origin, points)
+        np.testing.assert_array_equal(ours[0], theirs[0])
+        assert ours[1] == theirs[1]
+        assert ours[1] == pytest.approx(plies.section_perimeter(*args), rel=1e-9)
+    # A circuit along y: out to 30, back to -20, out again past 0.
+    y = np.r_[0:30:0.7, 30:-20:-0.7, -20:10:0.7]
+    circuit = y[:, None] * [0.0, 1.0, 0.0] + [5.0, 0.0, 0.0]
+    arc = np.append(0.0, np.cumsum(np.abs(np.diff(y))))
+    axis = np.zeros(3), np.eye(3)[1]
+    for args in ((0.0, 1, 6.35), (0.0, -1, 6.35), (5.0, 1, 2.0), (0.0, 1, 25.0)):
+        ours = plies.circuit_end(circuit, arc, *axis, *args)
+        assert ours == nb["circuit_end"](circuit, arc, *axis, *args)
+    assert plies.circuit_end(circuit, arc, *axis, 0.0, 1, 6.35) == pytest.approx(
+        30 + 50 + 20
+    )
+    assert plies.circuit_end(circuit, arc, *axis, 0.0, 1, 25.0) is None
+    # The landing target: the next position ahead not wound (0.5 mm behind counts).
+    wound = np.array([True, False, True, False, False])
+    for free in (0.0, 9.0, 14.5, 25.0, 31.0, 35.9):
+        args = (free, 7.33, wound, 36.0)
+        assert plies.landing_target(*args) == nb["landing_target"](*args)
+    assert plies.landing_target(9.0, 7.33, wound, 36.0) == 3
+    assert plies.landing_target(14.5, 7.33, wound, 36.0) == 3  # 2 is wound
+    assert plies.landing_target(29.5, 7.33, wound, 36.0) == 4  # 0.18 behind
+    assert plies.landing_target(31.0, 7.33, wound, 36.0) == 1  # round the section
+    assert plies.landing_target(5.0, 7.33, np.ones(5, dtype=bool), 36.0) == 0
+    # The secant iteration on a landing that moves 0.9 mm per mm of extension
+    # from 3 mm short (the target at 2 / 0.9 + 3 = 5.22 mm), on a kinked one and
+    # on one that cannot reach its target (only at 0, 4 steps).
+    for miss in (
+        lambda e: 0.9 * e - 3 * 0.9 - 2.0,
+        lambda e: np.where(e < 4, e - 6.0, 1.5 * e - 8.0),
+        lambda e: e + 3.0,
+    ):
+        ours = plies.landing_secant(miss, 3.0, 0.5, 4)
+        assert ours == nb["landing_secant"](miss, 3.0, 0.5, 4)
+    assert plies.landing_secant(lambda e: 0.9 * e - 4.7, 3.0)[2:] == (2, True)
+    assert plies.landing_secant(lambda e: e + 3.0, 3.0) == (0.0, 3.0, 2, False)
+    names = ("LANDING_TOL", "LANDING_STEPS")
+    assert [getattr(plies, n) for n in names] == [nb[n] for n in names]
+    # Coverage shares: 0, 1 and 2+ tows by face area, outside the non-wind area.
+    added = rng.integers(0, 4, 50)
+    area, outside = rng.uniform(1.0, 3.0, 50), rng.random(50) > 0.2
+    ours = plies.coverage_shares(added, area, outside)
+    np.testing.assert_array_equal(ours, nb["coverage_shares"](added, area, outside))
+    count = np.minimum(added, 2)
+    expected = [area[outside & (count == k)].sum() for k in range(3)]
+    np.testing.assert_allclose(ours, np.array(expected) / area[outside].sum())
+    # The hoop angle (tan(alpha) = P / w), its revolutions and a connector's sweep.
+    for args in ((2 * np.pi * 50, 6.35), (100.0, 10.0)):
+        assert plies.hoop_angle(*args) == nb["hoop_angle"](*args)
+    assert plies.hoop_angle(2 * np.pi * 50, 6.35) == pytest.approx(88.842, abs=1e-3)
+    for args in ((20.0, 6.35), (63.5, 6.35), (41.3, 6.35)):
+        assert plies.hoop_revolutions(*args) == nb["hoop_revolutions"](*args)
+    assert plies.hoop_revolutions(20.0, 6.35) == 4
+    assert plies.hoop_revolutions(63.5, 6.35) == 10  # whole: not 11
+    # Spine stations and length on a bent spine (a parabola in the e1 direction of a
+    # tilted axis): a point on the plane perpendicular to the spine at x has the
+    # station x; the length is that of the curve.
+    a, e1, e2 = axis_frame(direction)
+    stations = np.arange(0.0, 401.0, 10.0)
+    centroids = (
+        point + stations[:, None] * a + (0.002 * (stations - 200) ** 2)[:, None] * e1
+    )
+    curve = spine.spine_curve(stations, centroids, point, a)
+    x = np.array([30.0, 120.0, 200.0, 333.3, 390.0])
+    c, t = curve(x)
+    side = np.cross(t, e2)  # perpendicular to the spine
+    points = c + 40.0 * side + rng.uniform(-30, 30, (len(x), 1)) * e2
+    ours = plies.spine_station(points, curve, point, a)
+    np.testing.assert_array_equal(ours, nb["spine_station"](points, curve, point, a))
+    np.testing.assert_allclose(ours, x, atol=1e-6)
+    assert np.abs((points - point) @ a - x).max() > 10  # not the axial coordinate
+    args = (curve, a, 50.0, 350.0)
+    assert plies.spine_length(*args) == nb["spine_length"](*args)
+    fine = curve(np.linspace(50.0, 350.0, 30001))[0]
+    chords = np.linalg.norm(np.diff(fine, axis=0), axis=1).sum()
+    assert plies.spine_length(*args) == pytest.approx(chords, rel=1e-5)
+    assert plies.spine_length(curve, a, 350.0, 50.0) == plies.spine_length(*args)
+    t = np.radians(np.linspace(0.0, -400.0, 300))  # 400 deg about a tilted axis
+    helix = np.stack([50 * np.cos(t), np.linspace(0.0, 30.0, 300), 50 * np.sin(t)], 1)
+    for axis_point, axis_dir in ((np.zeros(3), np.eye(3)[1]), (point, direction)):
+        ours = plies.swept_angle(helix + axis_point, axis_point, axis_dir)
+        assert ours == nb["swept_angle"](helix + axis_point, axis_point, axis_dir)
+    assert plies.swept_angle(helix, np.zeros(3), np.eye(3)[1]) == pytest.approx(400.0)
+    assert plies.CONNECTOR_SWEEP == nb["CONNECTOR_SWEEP"] == 180.0
 
 
 def test_cell_frame_matches_notebook():
@@ -567,6 +724,7 @@ def test_machine_path_matches_notebook():
         fibre, sides, base = get["roller_pose"](points, tangents, normals, 25.0, 1)
         over = get["roller_pose"](points, tangents, normals, 25.0, -1)
         length, solved = get["free_fibre_length"](scene, base, fibre, 50.0)
+        caps = [get["cap_free_fibre"](length, solved, c) for c in (None, 80.0)]
         tcp = base + length[:, None] * fibre
         facing = get["facing_direction"](vertices, faces, scene, tcp)
         rho = get["axis_distance"](tcp, axis[0], axis[1] / np.linalg.norm(axis[1]))
@@ -593,9 +751,10 @@ def test_machine_path_matches_notebook():
         results.append(
             (fibre, sides, base, *over, length, solved, facing, rho, e1, start)
             + (*raised, *heads[0], *heads[1], *rollers, lines, *deviation, *speed)
-            + (near, hits)
+            + (near, hits, *caps[0], *caps[1])
         )
-    assert results[0][7].any() and len(results[0][-7]) > 2  # solved, joined
+    assert results[0][7].any() and len(results[0][-11]) > 2  # solved, joined
+    assert results[0][-1].any() and not results[0][-1].all()  # some capped
     for a, b in zip(*results, strict=True):
         np.testing.assert_array_equal(a, b)
     names = (

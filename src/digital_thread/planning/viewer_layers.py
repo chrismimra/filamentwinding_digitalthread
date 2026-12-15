@@ -23,6 +23,9 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
 - `add_machine_path` (P7): a machine path played like a program, with the roller,
   the free fibre to the touch-down point, the path laid up to it with its
   turnarounds (P4) and the flags.
+- `add_plan` (P5): a plan of plies as one ribbon, laid circuit by circuit with the
+  slider, with its turnarounds, the coverage map per ply and the build-up
+  thickness.
 """
 
 from dataclasses import dataclass
@@ -36,6 +39,7 @@ from digital_thread.planning import kuka
 from digital_thread.planning.analysis import CLASSES, MandrelAnalysis
 from digital_thread.planning.curvature import face_frames
 from digital_thread.planning.engine import SLIP_MARGIN
+from digital_thread.planning.plies import CONNECTOR, EXTENSION
 from digital_thread.planning.surface import TOW_WIDTH
 from digital_thread.planning.turnaround import boundary_clearance, turnaround_boundary
 
@@ -51,6 +55,10 @@ CROSS = 10.0  # mm, half the length of the cross at the end of a failed path
 # Turnarounds (P4): the ribbon's edges outlined; the non-wind boundary as a line;
 # a turnaround short of the distance marked where it comes closest.
 TURNAROUND_COLOUR, BOUNDARY_COLOUR, SHORTFALL_COLOUR = "cyan", "black", "orangered"
+# The plan (P5): faces with 0, 1 and 2+ tows of a ply; the build-up thickness.
+COVERAGE_COLOURS, BUILDUP_CMAP = ("white", "mediumseagreen", "darkorange"), "plasma"
+EXTENSION_COLOUR = "magenta"  # the landing extensions (P5), outlined as turnarounds
+CONNECTOR_COLOUR = "gold"  # the connectors between plies (P5), likewise
 
 
 # Tows -----------------------------------------------------------------------
@@ -192,20 +200,7 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
         width,
         path.ratio,
         path.tangents,
-        clim=(0.0, SLIP_MARGIN),
-        cmap=RATIO_CMAP,
-        above_color=SLIP_COLOUR,
-        nan_color=BRIDGE_COLOUR,
-        show_scalar_bar=RATIO_BAR not in p.scalar_bars,
-        scalar_bar_args={
-            "title": RATIO_BAR,
-            "vertical": True,
-            "position_x": 0.86,
-            "title_font_size": 14,
-            "position_y": 0.3,
-            "above_label": "slips",
-            "nan_annotation": True,
-        },
+        **_ratio_style(p),
     )
     bridging = np.flatnonzero(path.bridges)
     dots = pv.PolyData(path.points[bridging])
@@ -245,6 +240,49 @@ def add_path(viewer, path, name="path", width=TOW_WIDTH):
     _path_summary(viewer, f"{tow.name}: {path.summary()}")
     viewer.step(viewer.n_steps - 1)
     return tow
+
+
+def _ratio_style(plotter):
+    """`add_mesh` style of a ribbon coloured by |lambda|/mu (`add_path`): 0 to
+    SLIP_MARGIN, SLIP_COLOUR above, BRIDGE_COLOUR where it bridges; one colour
+    bar for all."""
+    return {
+        "clim": (0.0, SLIP_MARGIN),
+        "cmap": RATIO_CMAP,
+        "above_color": SLIP_COLOUR,
+        "nan_color": BRIDGE_COLOUR,
+        "show_scalar_bar": RATIO_BAR not in plotter.scalar_bars,
+        "scalar_bar_args": {
+            "title": RATIO_BAR,
+            "vertical": True,
+            "position_x": 0.86,
+            "title_font_size": 14,
+            "position_y": 0.3,
+            "above_label": "slips",
+            "nan_annotation": True,
+        },
+    }
+
+
+def _add_outline(viewer, name, path, width, mask, laid, colour=EXTENSION_COLOUR):
+    """The edges of a path's ribbon over the samples with `mask` (k,) as lines in
+    the colour (layer `name`), growing with the slider: laid(i) is the path
+    segments laid at global step i, as the ribbon's."""
+    edges = tow_ribbon(path.points, path.normals, width, path.tangents).points
+    segment = np.flatnonzero(mask[:-1] & mask[1:])
+    ends = np.stack([3 * segment, 3 * segment + 3], axis=1)  # left edge
+    ends = np.stack([ends, ends + 2], axis=1).reshape(-1, 2)  # and the right one
+    all_lines = np.column_stack([np.full(len(ends), 2), ends]).ravel()
+    outline = pv.PolyData(edges, lines=all_lines)
+    actor = viewer.plotter.add_mesh(
+        outline, color=colour, line_width=4, render_lines_as_tubes=True
+    )
+    viewer.add_layer(name, actor)
+
+    def show_up_to(i):
+        outline.lines = all_lines[: 3 * 2 * np.searchsorted(segment, laid(i))]
+
+    viewer.add_stepper(show_up_to)
 
 
 def _add_turnarounds(viewer, name, path, width, laid=None):
@@ -476,7 +514,12 @@ def add_analysis(viewer, analysis):
 # P7 machine path ------------------------------------------------------------------
 
 # Flags of the machine path, at the touch-down points of the flagged lines.
-FLAG_COLOURS = {"collision": "red", "speed limit": "darkorange", "yaw limit": "purple"}
+FLAG_COLOURS = {
+    "collision": "red",
+    "speed limit": "darkorange",
+    "yaw limit": "purple",
+    "free fibre capped": "gold",
+}
 ROLLER_COLOUR, FIBRE_COLOUR = "dimgrey", "black"
 
 
@@ -540,6 +583,7 @@ def add_machine_path(viewer, machine_path):
         "collision": mp.collision,
         "speed limit": mp.speed_limit,
         "yaw limit": mp.yaw_limit,
+        "free fibre capped": mp.capped,
     }
     markers = [
         p.add_mesh(
@@ -570,3 +614,97 @@ def add_machine_path(viewer, machine_path):
     _path_summary(viewer, f"{name}: {mp.summary()}")
     viewer.step(viewer.n_steps - 1)
     return playback
+
+
+# P5 plan ------------------------------------------------------------------------
+
+
+def add_plan(viewer, plan):
+    """A P5 plan (plies.Plan) as the layer "plan": its path as one ribbon of the tow
+    width, coloured by |lambda|/mu as by `add_path`; the slider steps circuit by
+    circuit (step i: the circuits up to i laid; the title names the ply
+    (`Plan.ply_name`) and "circuit j of n", n the ply's planned circuits). Its
+    turnarounds are outlined as by `add_path` ("plan turnarounds", growing with the circuits),
+    with the non-wind boundary, its landing extensions (role EXTENSION) in
+    EXTENSION_COLOUR ("plan extensions", likewise) and its connectors between
+    plies (role CONNECTOR, shown with the next ply's first circuit) in
+    CONNECTOR_COLOUR ("plan connectors"). Colour layers, off at first: "ply k
+    coverage" per ply (the tow count per face the ply added: 0, 1, 2+, in
+    COVERAGE_COLOURS) and "build-up thickness" (mm per face after the last tow).
+    The summary joins the "path summary" panel. ValueError for a viewer that has
+    other steps already (program, tows, paths)."""
+    if viewer.n_steps:
+        raise ValueError("the viewer has steps already: add the plan to its own viewer")
+    plotter, path = viewer.plotter, plan.path
+    width = plan.winding["tow_width"]
+    ribbon = tow_ribbon(path.points, path.normals, width, path.tangents)
+    ribbon.point_data["scalars"] = np.repeat(path.ratio, 3)  # across the ribbon
+    actor = plotter.add_mesh(
+        ribbon, scalars="scalars", interpolation="gouraud", **_ratio_style(plotter)
+    )
+    viewer.in_front(actor, 3)
+    viewer.add_layer("plan", actor)
+    all_faces = ribbon.faces.copy()
+    n = len(plan.circuit_ply)
+    # Each circuit's last sample: before the ply or the circuit changes.
+    changes = (np.diff(plan.ply) != 0) | (np.diff(plan.circuit) != 0)
+    last = np.append(np.flatnonzero(changes), len(plan.circuit) - 1)
+    first = np.searchsorted(plan.circuit_ply, plan.circuit_ply, side="left")
+
+    def show(i):
+        """The circuits up to i laid."""
+        ribbon.faces = all_faces[: 2 * 5 * last[i]]  # two quads (4, a, b, c, d) each
+
+    def label(i):
+        k = int(plan.circuit_ply[i])
+        return (
+            f"step {i} / {n - 1}\n{plan.ply_name(k)}: circuit {i - first[i] + 1} "
+            f"of {plan.circuits[k]}"
+        )
+
+    viewer.add_stepper(show)
+    viewer.step_label = label
+    viewer.set_steps(n)
+    if len(path.turnarounds):
+        _add_turnarounds(viewer, "plan", path, width, lambda i: last[i])
+    extended = plan.role == EXTENSION
+    if extended.any():
+        _add_outline(
+            viewer, "plan extensions", path, width, extended, lambda i: last[i]
+        )
+    connector = plan.role == CONNECTOR
+    if connector.any():
+        _add_outline(
+            viewer,
+            "plan connectors",
+            path,
+            width,
+            connector,
+            lambda i: last[i],
+            CONNECTOR_COLOUR,
+        )
+    for k, added in enumerate(plan.coverage):
+        name = f"ply {k + 1} coverage"
+        mesh = viewer.mesh.copy()  # own active scalars per layer
+        mesh.cell_data[name] = np.minimum(added, 2)
+        actors = viewer.scalar_layer(
+            mesh,
+            name,
+            f"{name} (tows: 0 / 1 / 2+)",
+            cmap=list(COVERAGE_COLOURS),
+            clim=(-0.5, 2.5),
+            n_colors=3,
+        )
+        viewer.add_layer(name, actors, visible=False, group="colour")
+    mesh = viewer.mesh.copy()
+    mesh.cell_data["build-up thickness"] = plan.thickness
+    actors = viewer.scalar_layer(
+        mesh,
+        "build-up thickness",
+        "build-up thickness (mm)",
+        cmap=BUILDUP_CMAP,
+        clim=(0.0, max(float(plan.thickness.max()), 1e-6)),
+    )
+    viewer.add_layer("build-up thickness", actors, visible=False, group="colour")
+    _path_summary(viewer, plan.summary())
+    viewer.step(n - 1)

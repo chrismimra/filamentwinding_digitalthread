@@ -5,10 +5,12 @@ march across the facets along the straightest geodesic (Polthier & Schmies 1998)
 steered away from it to hold a winding angle or a slippage tendency, the winding angle
 and the slippage tendency (Fu et al. 2017). Package only: `march` with its input checks
 and the snapping of the start point, the friction, the slip flag, the turnarounds
-(module `turnaround`) put together with the march, `TowPath` with its summary.
+(module `turnaround`) put together with the march, `TowPath` with its summary, its
+first samples (`TowPath.first`, `TowPath.up_to`) and paths joined into one
+(`TowPath.join`, P5).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import partial
 from itertools import pairwise
 
@@ -411,6 +413,9 @@ def trace_path(
     )
 
 
+TURNAROUND_FIELDS = ("turnarounds", "shortfall", "unfinished")  # per turnaround
+
+
 @dataclass
 class TowPath:
     """A path on the winding surface, smooth, sampled every SPACING from the start to
@@ -440,12 +445,100 @@ class TowPath:
     turnarounds: np.ndarray  # (j, 2) sample indices
     shortfall: np.ndarray  # (j,) mm
     unfinished: np.ndarray  # (j,) bool
+    # (k,) bool: in a turnaround's hold at alpha = 90 deg (P5 landing extension)
+    in_extension: np.ndarray
 
     @property
     def ratio(self):
         """|lambda| / mu (k,), NaN where the path bridges; mu averaged over the
         same window as lambda (`mu_window`)."""
         return np.abs(self.lam) / self.mu_window
+
+    def first(self, i) -> "TowPath":
+        """The path's first i samples, complete, with the turnarounds that start
+        among them (one cut short is marked unfinished)."""
+        keep = self.turnarounds[:, 0] < i
+        unfinished = self.unfinished[keep] | (self.turnarounds[keep, 1] > i - 1)
+        values = {
+            f.name: getattr(self, f.name)[:i]
+            for f in fields(self)
+            if isinstance(getattr(self, f.name), np.ndarray)
+        }
+        values.update(
+            turnarounds=np.minimum(self.turnarounds[keep], i - 1),
+            shortfall=self.shortfall[keep],
+            unfinished=unfinished,
+        )
+        return TowPath(**values, snap_distance=self.snap_distance, failure=None)
+
+    def up_to(self, end) -> "TowPath":
+        """The path up to the arc length `end` (mm), complete: its samples before it
+        and one at it, interpolated between the samples around it (linear; unit
+        vectors normalised; faces and flags of the nearer sample), with the
+        turnarounds that start among them (one cut short is marked unfinished)."""
+        arc = self.arc_length
+        i = int(np.searchsorted(arc, end, side="left"))  # arc[i - 1] < end <= arc[i]
+        t = (end - arc[i - 1]) / (arc[i] - arc[i - 1])
+        head = self.first(i)
+        if t <= 1e-9:
+            return head
+        values = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if not isinstance(value, np.ndarray) or f.name in TURNAROUND_FIELDS:
+                continue
+            if value.dtype.kind == "f":
+                at = value[i - 1] + t * (value[i] - value[i - 1])
+            else:
+                at = value[i - 1] if t < 0.5 else value[i]
+            if f.name in ("tangents", "normals"):
+                at = at / np.linalg.norm(at)
+            values[f.name] = np.concatenate([getattr(head, f.name), [at]])
+        turns = {name: getattr(head, name) for name in TURNAROUND_FIELDS}
+        return TowPath(
+            **values, **turns, snap_distance=self.snap_distance, failure=None
+        )
+
+    @staticmethod
+    def parts(paths) -> list:
+        """The consecutive paths as `join` joins them: a path whose last sample is
+        where the next one starts (within 1e-6 mm) without that sample."""
+        return [
+            q.first(len(q.points) - 1)
+            if k + 1 < len(paths)
+            and np.linalg.norm(paths[k + 1].points[0] - q.points[-1]) < 1e-6
+            else q
+            for k, q in enumerate(paths)
+        ]
+
+    @staticmethod
+    def join(paths) -> "TowPath":
+        """One path of consecutive paths, each starting near where the one before
+        ended (`parts`: a sample where the next path starts left out): the samples
+        in order, the arc length running on (across the gap between them too), the
+        turnarounds renumbered; the first path's snapping distance and the last
+        one's failure."""
+        failure = paths[-1].failure
+        paths = TowPath.parts(paths)
+        values = {
+            f.name: np.concatenate([getattr(q, f.name) for q in paths])
+            for f in fields(TowPath)
+            if isinstance(getattr(paths[0], f.name), np.ndarray)
+            and f.name not in ("arc_length", "turnarounds")
+        }
+        arcs, turns, offset, at = [], [], 0, 0.0
+        for k, q in enumerate(paths):
+            if k:
+                at += float(np.linalg.norm(q.points[0] - paths[k - 1].points[-1]))
+            arcs.append(at + q.arc_length - q.arc_length[0])
+            at = arcs[-1][-1]
+            turns.append(q.turnarounds + offset)
+            offset += len(q.points)
+        values.update(
+            arc_length=np.concatenate(arcs),
+            turnarounds=np.concatenate(turns).reshape(-1, 2).astype(np.int64),
+        )
+        return TowPath(**values, snap_distance=paths[0].snap_distance, failure=failure)
 
     def summary(self) -> str:
         """On-screen text: the length, how the path ended, its turnarounds, those
@@ -486,6 +579,9 @@ def march(
     slip=None,
     mu=(0.2, 0.15),
     turnarounds=False,
+    width=TOW_WIDTH,
+    extension=None,
+    connector=None,
 ) -> TowPath:
     """A path on the winding surface (bare or built up; not changed).
 
@@ -505,6 +601,18 @@ def march(
     returns at the mirrored alpha of the turnaround start (geodesic priority) or at
     the set alpha (angle priority), with the heading reversed; with angle priority
     a path that reverses on its own reverses its heading too.
+    `width`: the tow width (mm) of the turnarounds' distance (half of it), of the
+    windows of lambda and mu and of the path entering a face again (tow-tow).
+    `extension` (`turnaround.Extension`: heading, mm; with turnarounds): the first
+    turnaround that returns with this heading holds alpha = 90 deg for that length
+    once it reaches it
+    (the landing extension of P5, `turnaround.hold_turnaround`), marked per sample
+    (`TowPath.in_extension`).
+    `connector` (`turnaround.ConnectorTarget`: alpha, heading, lead): a connector
+    between plies (P5, `turnaround.trace_connector`; not with turnarounds or a set
+    slip): the path runs `lead` (mm) on its course (with its priority), then turns
+    at |lambda| = mu to the course of that alpha (deg) and heading and ends there;
+    `length` bounds it (failed if it runs out first).
     """
     if not 0 <= alpha <= 90:
         raise ValueError(f"alpha must be within 0 to 90 deg, not {alpha:g}")
@@ -518,6 +626,8 @@ def march(
         raise ValueError("a set slip excludes angle priority")
     if turnarounds and slip is not None:
         raise ValueError("turnarounds exclude a set slip")
+    if connector is not None and (turnarounds or slip is not None):
+        raise ValueError("a connector excludes turnarounds and a set slip")
     s = surface
     scene = mesh_scene(s.vertices, s.faces)
     starts, snap_distance = _snap(s, scene, start)
@@ -557,7 +667,7 @@ def march(
             FLATNESS_TOL,
             mu,
             s.tow_count,
-            TOW_WIDTH,
+            width,
         )
     trace = partial(
         trace_path,
@@ -568,8 +678,25 @@ def march(
         s.nonwind,
     )
     start_end_arcs, shortfall = np.zeros((0, 2)), np.zeros(0)
-    unfinished = np.zeros(0, dtype=bool)
-    if turnarounds:
+    unfinished, held = np.zeros(0, dtype=bool), np.zeros((0, 2))
+    splits = np.zeros(0)
+    if connector is not None:
+        traced = turnaround.trace_connector(
+            s,
+            trace,
+            spine,
+            curvatures,
+            mu,
+            (point, face, direction),
+            length,
+            heading,
+            alpha if priority == "angle" else None,
+            turnaround.ConnectorTarget(*connector),
+            width,
+        )
+        (points, faces, directions, turns), failure = traced.rows, traced.ended
+        splits = np.array([traced.turn_from])
+    elif turnarounds:
         traced = turnaround.trace_with_turnarounds(
             s,
             trace,
@@ -580,10 +707,13 @@ def march(
             length,
             heading,
             alpha if priority == "angle" else None,
+            width,
+            extension,
         )
         (points, faces, directions, turns), failure = traced.rows, traced.ended
         start_end_arcs, shortfall = traced.start_end_arcs, traced.shortfall
-        unfinished = traced.unfinished
+        unfinished, held = traced.unfinished, traced.held_arcs
+        splits = start_end_arcs.ravel()
     else:
         points, faces, directions, turns, failure = trace(
             point, face, direction, length, turn
@@ -591,15 +721,15 @@ def march(
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     arc_length = np.concatenate([[0.0], np.cumsum(steps)])
     kappa_n = normal_curvature(directions, *(c[faces] for c in curvatures))
-    lam = slippage_tendency(turns, kappa_n, arc_length, TOW_WIDTH, FLATNESS_TOL)
-    tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length)
+    lam = slippage_tendency(turns, kappa_n, arc_length, width, FLATNESS_TOL)
+    tow_tow = (s.tow_count[faces] > 0) | _entered_again(faces, arc_length, width)
     friction = np.where(tow_tow, mu[1], mu[0])
-    window = friction_window(friction, kappa_n, arc_length, TOW_WIDTH, FLATNESS_TOL)
+    window = friction_window(friction, kappa_n, arc_length, width, FLATNESS_TOL)
     slips = np.abs(lam) > SLIP_MARGIN * window
     marched = arc_length, lam, friction, window, slips, np.isnan(lam)
     if arc_length[-1] > 0.1:
         points, tangents, arc_length = smooth_path(
-            points, arc_length, SPACING, SMOOTHING, CREASE, start_end_arcs.ravel()
+            points, arc_length, SPACING, SMOOTHING, CREASE, splits
         )
     else:  # too short to smooth
         tangents = directions
@@ -615,6 +745,9 @@ def march(
     ends = ends.reshape(-1, 2)
     index = np.arange(len(arc_length))[:, None]
     inside = ((index >= ends[:, 0]) & (index <= ends[:, 1])).any(axis=1)
+    held = held[~np.isnan(held[:, 0])]
+    at = arc_length[:, None]
+    extended = ((at >= held[:, 0]) & (at <= held[:, 1])).any(axis=1)
     return TowPath(
         points=points,
         tangents=tangents,
@@ -633,6 +766,7 @@ def march(
         turnarounds=ends,
         shortfall=shortfall,
         unfinished=unfinished,
+        in_extension=extended,
     )
 
 
@@ -657,9 +791,9 @@ def _resample(samples, arc_length, lam, mu, mu_window, slips, bridges):
     return np.where(bridges, np.nan, lam), mu[nearest], window, slips, bridges
 
 
-def _entered_again(faces, arc_length):
+def _entered_again(faces, arc_length, width):
     """Mask (k,) of the points on a face that the path enters again more than a tow
-    width after leaving it (not where it merely grazes an edge of the face)."""
+    width (mm) after leaving it (not where it merely grazes an edge of the face)."""
     again = np.zeros(len(faces), dtype=bool)
     left = {}  # face -> arc length where the path last left it
     for i in range(1, len(faces)):
@@ -667,7 +801,7 @@ def _entered_again(faces, arc_length):
             again[i] = again[i - 1]
             continue
         left[faces[i - 1]] = arc_length[i]
-        again[i] = arc_length[i] - left.get(faces[i], np.inf) > TOW_WIDTH
+        again[i] = arc_length[i] - left.get(faces[i], np.inf) > width
     return again
 
 

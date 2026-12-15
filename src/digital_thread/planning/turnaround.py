@@ -4,8 +4,10 @@ or a surface edge.
 Copy of the notebook cell `# Turnarounds` (kept identical by the reference test):
 the non-wind boundary and a path's clearance from it, the semi-geodesic turn at the
 friction limit (Koussios 2004; Fu et al. 2017, eq. 7) and the search for the latest
-turnaround start. Package only: the boundary of a surface (`turnaround_boundary`) and
-the turnarounds put together for `engine.march` (`trace_with_turnarounds`).
+turnaround start. Package only: the boundary of a surface (`turnaround_boundary`),
+the turnarounds put together for `engine.march` (`trace_with_turnarounds`) and the
+connector between plies (P5: `trace_connector` towards its `ConnectorTarget`, as
+`Connector`; CONNECTOR_UNTAKEN).
 """
 
 from dataclasses import dataclass, field
@@ -43,25 +45,38 @@ class Rows(NamedTuple):
 class Attempt(NamedTuple):
     """A turnaround traced from a start (`trace_turnaround`): its rows, why it ended
     early ("surface edge", "non-wind area" or None), the smallest clearance (mm) of
-    it and its check, and whether it took its return course."""
+    it and its check, whether it took its return course and the arc lengths (mm)
+    where its hold at alpha = 90 deg began and ended (P5 landing extension; None
+    without one)."""
 
     rows: Rows
     ended: str | None
     closest: float
     finished: bool
+    held: tuple | None = None
 
 
 class Turnarounds(NamedTuple):
     """A path with turnarounds (`trace_turnarounds`): its rows, why it ended early
     (as `trace_path`, or NO_ROOM), per turnaround its start and end arc lengths
-    (j, 2), its shortfall (j,) (mm below half_width, 0 if kept) and whether the
-    path's length ran out in it (j,)."""
+    (j, 2), its shortfall (j,) (mm below half_width, 0 if kept), whether the
+    path's length ran out in it (j,) and the arc lengths where it held alpha = 90
+    deg (j, 2) (the landing extension, P5; NaN without one)."""
 
     rows: Rows
     ended: str | None
     start_end_arcs: np.ndarray
     shortfall: np.ndarray
     unfinished: np.ndarray
+    held_arcs: np.ndarray
+
+
+class Extension(NamedTuple):
+    """A landing extension (P5): the first turnaround that returns with the heading
+    (+1 or -1) holds alpha = 90 deg for the length (mm)."""
+
+    heading: int
+    length: float
 
 
 def contour_segments(vertices, faces, values, mask):
@@ -159,7 +174,9 @@ class Turning:
     reached, per face the arc length where the path last left it (continued), the
     heading of the return leg, the arc length where it took its course (None until
     then), its turning direction (sign), its face and whether it entered that face
-    again (more than a tow width after leaving it)."""
+    again (more than a tow width after leaving it); with a landing extension, the
+    arc lengths where its hold at alpha = 90 deg begins and ends (None until
+    then)."""
 
     arc: float
     left: dict
@@ -168,9 +185,13 @@ class Turning:
     sign: float | None = None
     face: int | None = None
     again: bool = False
+    hold_from: float | None = None
+    hold_to: float | None = None
 
 
-def hold_turnaround(target, normals, spine, curvatures, tol, mu, tow_count, width):
+def hold_turnaround(
+    target, normals, spine, curvatures, tol, mu, tow_count, width, hold=None
+):
     """Factory of the steering of `trace_path` in a turnaround (semi-geodesic,
     Koussios 2004): from the start (point, face, direction, `left`, `arc`, heading
     of the return leg) the path turns by kappa_g = mu |kappa_n| (|lambda| = mu, Fu
@@ -182,13 +203,21 @@ def hold_turnaround(target, normals, spine, curvatures, tol, mu, tow_count, widt
     face with tows or entered again more than `width` (mm) after leaving it; `left`
     maps the faces of the path before to the arc length where it last left them
     and `arc` is the arc length at the start (both continued). The factory returns
-    the steering and its state (`Turning`)."""
+    the steering and its state (`Turning`).
+    With an `extension` (mm, the landing extension of P5) at the start, the path
+    turns exactly to alpha = 90 deg, holds it for that length with the steering
+    hold(point, face, direction, left, arc, heading) (`angle_legs` at 90 deg:
+    friction-limited, as in P3) and then turns on to its course; the step where
+    the hold ends turns by its part after the hold (so that the path changes
+    continuously with the extension)."""
 
-    def start(point, face, direction, left, arc, heading):
+    def start(point, face, direction, left, arc, heading, extension=0.0):
         aim = target(point, face, direction, heading)
         state = Turning(arc, left, heading)
+        held = None
 
         def turn(point, face, direction, step, previous):
+            nonlocal held
             state.arc += step
             if face != state.face:
                 left[state.face] = state.arc
@@ -196,9 +225,14 @@ def hold_turnaround(target, normals, spine, curvatures, tol, mu, tow_count, widt
                 state.again = state.arc - left.get(face, np.inf) > width
             if state.end is not None:
                 return 0.0
+            if held is not None:  # holding alpha = 90 deg
+                over = state.arc - state.hold_to
+                if over < 0:
+                    return held(point, face, direction, step, previous)
+                held, step = None, over
             t = spine_tangent(point[None], *spine)[0]
-            rest = (aim - course(direction, t, normals[face]) + np.pi) % (2 * np.pi)
-            rest -= np.pi
+            now = course(direction, t, normals[face])
+            rest = (aim - now + np.pi) % (2 * np.pi) - np.pi
             if state.sign is None:
                 # The sign that raises alpha: the body angle only decreases, so the
                 # course lies in (0, pi), and the return course (heading reversed)
@@ -212,6 +246,11 @@ def hold_turnaround(target, normals, spine, curvatures, tol, mu, tow_count, widt
             if state.sign * rest <= limit:  # taken (or passed by the geodesic)
                 state.end = state.arc
                 return float(rest) if state.sign * rest > 0 else 0.0
+            up = (np.pi / 2 - now + np.pi) % (2 * np.pi) - np.pi  # to 90 deg
+            if extension > 0 and state.hold_from is None and state.sign * up <= limit:
+                state.hold_from, state.hold_to = state.arc, state.arc + extension
+                held = hold(point, face, direction, left, state.arc, heading)
+                return float(up)
             return float(state.sign * limit)
 
         return turn, state
@@ -299,16 +338,22 @@ def _pieces(trace, start, length, turn, clearance, stop):
         start = _end(parts[-1])
 
 
-def trace_turnaround(trace, turn, state, clearance, start, length, legs=None):
+def trace_turnaround(
+    trace, turn, state, clearance, start, length, legs=None, axis=None
+):
     """A turnaround traced (trace(point, face, direction, length, turn), as
     `trace_path`) from start (point, face, direction) with the steering (turn,
     state) of `hold_turnaround`, until it takes its course, ends early, runs
     `length` (mm) or comes closer than DENSE (mm) to the boundary (then it is not
     workable, `latest_start`). As a check, the leg after it (the geodesic, or the
     steering legs(point, face, direction, left, arc, heading), `angle_legs`) is
-    traced on until it is as far from the boundary as the turnaround's start (or
+    traced on until it is as far from the boundary as the turnaround's start or,
+    with the `axis` (point, unit direction), back at the start's cross-section
+    (the plane perpendicular to the axis through it, in the return heading) (or
     the length ends, or it comes that close): a turnaround that takes its course
-    but leaves the path running on into the area does not keep the distance.
+    but leaves the path running on into the area does not keep the distance. The
+    cross-section limits the check to the near end: from a start nearer the other
+    end, the check leg would run on until it is that far from the other end.
     Returns the `Attempt`: the turnaround's rows up to where it took its course,
     why it ended early, the smallest clearance (mm, along the points at most DENSE
     apart) of it and the check, and whether it took its course."""
@@ -333,18 +378,28 @@ def trace_turnaround(trace, turn, state, clearance, start, length, legs=None):
         if legs is not None:
             arc = arc0 + _arc(rows.points)[-1]
             steer = legs(*_end(rows), state.left, arc, state.heading)
-        check = _pieces(trace, _end(rows), rest, steer, clearance, check_stops)[0]
-        d = clearance(densify(check.points)[0])
+        near = clearance
+        if axis is not None:  # beyond the start's cross-section: as far as it
+
+            def near(points):
+                behind = state.heading * ((points - start[0]) @ axis[1]) < 0
+                return np.where(behind, clearance(points), np.inf)
+
+        check = _pieces(trace, _end(rows), rest, steer, near, check_stops)[0]
+        d = near(densify(check.points)[0])
         back = np.flatnonzero(d >= away)
         closest = min(closest, d[: back[0] + 1].min() if back.size else d.min())
-    return Attempt(rows, ended, closest, state.end is not None)
+    held = None if state.hold_from is None else (state.hold_from, state.hold_to)
+    return Attempt(rows, ended, closest, state.end is not None, held)
 
 
 def latest_start(attempt, hit, half_width, tol=SEARCH_TOL):
     """The latest start s (mm of arc length) in [0, hit) whose turnaround keeps the
     centre line half_width from the boundary (attempt(s) -> `Attempt`, as
-    `trace_turnaround`): searched backwards from the hit in steps doubling from tol,
-    then refined by bisection to tol. If none does, the latest workable start,
+    `trace_turnaround`): searched backwards from the hit in steps doubling from tol
+    (where a step would pass the leg's start, at 0, halfway between the last start
+    tried and 0 instead, and so on; 0 once that is below tol), then refined by
+    bisection to tol. If none does, the latest workable start,
     searched alike: its turnaround takes its course without ending early, and its
     centre line stays at least DENSE off the boundary (closer, it may cross it
     between the points where the clearance is taken). Returns s and its attempt,
@@ -367,7 +422,9 @@ def latest_start(attempt, hit, half_width, tol=SEARCH_TOL):
     for ok in (keeps, workable):
         step, hi, lo = tol, hit, None
         while lo is None:
-            s = max(hit - step, 0.0)
+            s = hit - step
+            if s <= 0.0:  # never past the leg's start, which may not be workable
+                s = hi / 2 if hi / 2 >= tol else 0.0
             if ok(s):
                 lo = s
             elif s == 0.0:
@@ -417,16 +474,20 @@ class Progress:
     next leg's start (point, face, direction) and heading, the arc length done (mm),
     per face the arc length where the path last left it, the rows of its parts, per
     turnaround its start and end arc lengths, shortfall and whether it is
-    unfinished, why the path ended early and whether it is over."""
+    unfinished, why the path ended early and whether it is over; the landing
+    extension still to be made (return heading, mm; None) and per turnaround the
+    arc lengths of its hold at 90 deg (NaN without one)."""
 
     start: tuple
     heading: int
+    extension: Extension | None = None
     done: float = 0.0
     left: dict = field(default_factory=dict)
     parts: list = field(default_factory=list)
     start_end_arcs: list = field(default_factory=list)
     shortfall: list = field(default_factory=list)
     unfinished: list = field(default_factory=list)
+    held: list = field(default_factory=list)
     ended: str | None = None
     over: bool = False
 
@@ -439,8 +500,16 @@ def trace_leg(path, trace, turnaround, clearance, half_width, length, legs, axis
     turnaround (`latest_start`; each attempt traced as if the path went on, up to
     `length` in all) and the turnaround added, cut where the path's length ends
     (then unfinished); or, without a workable start, kept up to its last point
-    that keeps the distance, where the path ends (NO_ROOM)."""
+    that keeps the distance, where the path ends (NO_ROOM). A turnaround that
+    returns with the heading of the path's landing extension, the first, holds
+    90 deg for its length (`hold_turnaround`): its start is searched without the
+    extension, and the turnaround from there is extended if that is workable (else
+    it is laid without), so that the start does not move with the extension's
+    length and the landing changes smoothly with it."""
     done, left, heading = path.done, path.left, path.heading
+    extension = 0.0
+    if path.extension is not None and path.extension.heading == -heading:
+        extension = path.extension.length
     steer = None if legs is None else legs(*path.start, left, done, heading)
     *rows, ended = trace(*path.start, length - done, steer)
     leg = Rows(*rows)
@@ -465,12 +534,14 @@ def trace_leg(path, trace, turnaround, clearance, half_width, length, legs, axis
         path.over = True
         return
 
-    def attempt(s):
+    def attempt(s, extension=0.0):
         before = _up_to(leg, s)
         history = last_left(before.faces, done + _arc(before.points), left)
-        turn, state = turnaround(*_end(before), history, done + s, -heading)
+        turn, state = turnaround(*_end(before), history, done + s, -heading, extension)
         start = _end(before)
-        return trace_turnaround(trace, turn, state, clearance, start, length, legs)
+        return trace_turnaround(
+            trace, turn, state, clearance, start, length, legs, axis
+        )
 
     found = latest_start(attempt, min(hit, arc[-1]), half_width)
     if found is None:  # no room to turn around: the path ends before it
@@ -478,6 +549,11 @@ def trace_leg(path, trace, turnaround, clearance, half_width, length, legs, axis
         path.ended, path.over = NO_ROOM, True
         return
     s, turned = found
+    if extension > 0:  # from the start found without it, if workable with it
+        path.extension = None
+        extended = attempt(s, extension)
+        if extended.ended is None and extended.finished and extended.closest >= DENSE:
+            turned = extended
     rows, rest = turned.rows, length - done - s
     unfinished = _arc(rows.points)[-1] > rest + 1e-9
     if unfinished:  # the path's length ends in it
@@ -488,6 +564,10 @@ def trace_leg(path, trace, turnaround, clearance, half_width, length, legs, axis
     path.start_end_arcs.append((done + s, done + s + size))
     path.shortfall.append(max(half_width - turned.closest, 0.0))
     path.unfinished.append(unfinished)
+    held = (np.nan, np.nan)
+    if turned.held is not None:
+        held = tuple(min(a, done + s + size) for a in turned.held)
+    path.held.append(held)
     faces = np.concatenate([before.faces, rows.faces])
     arcs = done + np.concatenate([_arc(before.points), s + _arc(rows.points)])
     path.left = last_left(faces, arcs, left)
@@ -505,6 +585,7 @@ def trace_turnarounds(
     heading=1,
     legs=None,
     axis=None,
+    extension=None,
 ):
     """A path of `length` (mm) from start (point, face, direction) that turns
     around before the non-wind area and the surface edges (P4 Specs), leg by leg
@@ -514,7 +595,8 @@ def trace_turnarounds(
     `hold_turnaround`; the heading of the first leg is `heading`, reversed by each
     turnaround and, with the `axis` (point, unit direction), where a leg reverses
     on its own (`reversal`, by more than half_width twice): that leg ends at its
-    furthest point and the next one starts there);
+    furthest point and the next one starts there; the axis also limits the
+    turnarounds' checks, `trace_turnaround`);
     where its centre line comes closer than half_width (mm) to the boundary
     (clearance(points) -> mm, `boundary_clearance`; not on the stretch from its
     start that is already that close) or it ends early, a turnaround (the factory
@@ -523,8 +605,11 @@ def trace_turnarounds(
     where it took its return course; one that the length ends in is unfinished.
     A leg that stays clear (also one that reverses on its own) is kept as it is.
     Without a workable start the path ends at the leg's last point that keeps the
-    distance, as NO_ROOM. Returns the `Turnarounds`."""
-    path = Progress(start, heading)
+    distance, as NO_ROOM. With an `Extension` (return heading, mm), the first
+    turnaround that returns with that heading holds alpha = 90 deg for that
+    length (the landing extension of P5, `hold_turnaround`). Returns the
+    `Turnarounds`."""
+    path = Progress(start, heading, extension)
     while length - path.done > 1e-6 and not path.over:
         trace_leg(path, trace, turnaround, clearance, half_width, length, legs, axis)
     return Turnarounds(
@@ -533,6 +618,7 @@ def trace_turnarounds(
         np.array(path.start_end_arcs).reshape(-1, 2),
         np.array(path.shortfall),
         np.array(path.unfinished, dtype=bool),
+        np.array(path.held, dtype=float).reshape(-1, 2),
     )
 
 
@@ -569,23 +655,128 @@ def turnaround_boundary(surface):
 
 
 def trace_with_turnarounds(
-    surface, trace, spine, curvatures, mu, start, length, heading, alpha
+    surface,
+    trace,
+    spine,
+    curvatures,
+    mu,
+    start,
+    length,
+    heading,
+    alpha,
+    width=TOW_WIDTH,
+    extension=None,
 ):
     """The marched path with turnarounds (`trace_turnarounds`) for `engine.march`:
-    the surface's `Boundary` as the boundary, half a tow width as the distance;
+    the surface's `Boundary` as the boundary, half the tow width `width` (mm) as the
+    distance (and `width` for the friction, `hold_turnaround`);
     geodesic legs and the mirrored course as the return course, or, with angle
     priority at alpha (deg; None: geodesic), legs at alpha and the set alpha with
-    the heading reversed as the return course (`heading` that of the first leg)."""
+    the heading reversed as the return course (`heading` that of the first leg).
+    `extension` (`Extension`): the landing extension of P5, held at 90 deg
+    with angle priority (`angle_legs`)."""
     s = surface
-    friction = FLATNESS_TOL, mu, s.tow_count, TOW_WIDTH
+    friction = FLATNESS_TOL, mu, s.tow_count, width
+    mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
     target, legs = mirrored_course(s.face_normals, spine), None
     if alpha is not None:
         target = set_course(alpha)
-        mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
         legs = angle_legs(alpha, mesh, spine, curvatures, *friction)
-    steering = hold_turnaround(target, s.face_normals, spine, curvatures, *friction)
+    hold = angle_legs(90.0, mesh, spine, curvatures, *friction)
+    steering = hold_turnaround(
+        target, s.face_normals, spine, curvatures, *friction, hold
+    )
     clearance = boundary_clearance(turnaround_boundary(s).segments)
     axis = s.axis_point, s.axis_dir
     return trace_turnarounds(
-        trace, steering, clearance, TOW_WIDTH / 2, start, length, heading, legs, axis
+        trace,
+        steering,
+        clearance,
+        width / 2,
+        start,
+        length,
+        heading,
+        legs,
+        axis,
+        extension,
     )
+
+
+CONNECTOR_UNTAKEN = "the connector does not take its course"
+
+
+class ConnectorTarget(NamedTuple):
+    """Where a connector between plies goes (P5): a lead-in of `lead` (mm) on its
+    course, then the turn to the course of alpha (deg) and heading (+1 or -1)."""
+
+    alpha: float
+    heading: int
+    lead: float = 0.0
+
+
+class Connector(NamedTuple):
+    """A connector between plies (`trace_connector`): its rows, why it ended early
+    (as `trace_path`, or CONNECTOR_UNTAKEN) and the arc length (mm) where its turn
+    starts (after its lead-in)."""
+
+    rows: Rows
+    ended: str | None
+    turn_from: float
+
+
+def trace_connector(
+    surface,
+    trace,
+    spine,
+    curvatures,
+    mu,
+    start,
+    length,
+    heading,
+    alpha,
+    target,
+    width=TOW_WIDTH,
+):
+    """The marched connector between two plies (P5 Specs, Connector) for
+    `engine.march`: from start (point, face, direction) the target's lead-in
+    (`ConnectorTarget`) on the course it starts with (the geodesic, or with angle
+    priority at alpha (deg; None: geodesic) held at alpha and `heading`,
+    `angle_legs`), then the P4 turn at |lambda| = mu (`hold_turnaround`, with
+    `width` for the friction) to the target's course (`set_course`), where it
+    ends; traced (as
+    `trace_path`) in pieces of PIECE up to `length` (mm) in all. Returns the
+    `Connector`."""
+    s = surface
+    friction = FLATNESS_TOL, mu, s.tow_count, width
+    mesh = s.vertices, s.faces, s.vertex_normals, s.face_normals
+    parts, left, done, lead = [], {}, 0.0, target.lead
+    if lead > 0:
+        steer = None
+        if alpha is not None:
+            legs = angle_legs(alpha, mesh, spine, curvatures, *friction)
+            steer = legs(*start, {}, 0.0, heading)
+        *rows, ended = trace(*start, min(lead, length), steer)
+        parts.append(Rows(*rows))
+        done = _arc(parts[0].points)[-1]
+        if ended is not None or done >= length - 1e-9:
+            return Connector(parts[0], ended or CONNECTOR_UNTAKEN, done)
+        left = last_left(parts[0].faces, _arc(parts[0].points))
+        start = _end(parts[0])
+    steering = hold_turnaround(
+        set_course(target.alpha), s.face_normals, spine, curvatures, *friction
+    )
+    turn, state = steering(*start, left, done, target.heading)
+    rows, ended = _pieces(
+        trace,
+        start,
+        length - done,
+        turn,
+        lambda points: np.zeros(len(points)),
+        lambda _: state.end is not None,
+    )
+    if state.end is not None:
+        last = int(np.argmin(np.abs(_arc(rows.points) - (state.end - done))))
+        rows, ended = Rows(*(r[: last + 1] for r in rows)), None
+    elif ended is None:
+        ended = CONNECTOR_UNTAKEN
+    return Connector(_rows([*parts, rows]), ended, done)

@@ -77,6 +77,7 @@ def test_machine_json_round_trip_and_defaults(tmp_path):
     assert default.hang_up == (-150.0, 410.0, 0.0, 0.0)
     assert default.max_e1_speed is None
     assert (default.contact_offset, default.tcp_height, default.retract) == (50, 0, 200)
+    assert default.max_free_fibre == 200.0
     machine = Machine(
         y_offset=12.5,
         axis_flip=True,
@@ -91,6 +92,7 @@ def test_machine_json_round_trip_and_defaults(tmp_path):
         contact_offset=60.0,
         tcp_height=15.0,
         retract=150.0,
+        max_free_fibre=None,
     )
     machine.save(path)
     assert Machine.load(path) == machine

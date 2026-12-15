@@ -64,6 +64,7 @@ def test_cylinder_exact_answers(alpha, heading):
     assert slope == pytest.approx(rate, rel=0.001)
     # The roller never comes closer than the contact offset less 10 mm.
     assert not mp.collision.any() and not mp.yaw_limit.any()
+    assert not mp.capped.any()  # the free fibre at most 194 mm (20 deg)
     assert mp.roller_distance.min() > OFFSET - 10.0
 
 
@@ -103,6 +104,50 @@ def test_eye_side_plus_x_mirrors_the_head():
     turned = minus.roller_axes(minus.yaw, minus.e2) * turn  # a line: either sign
     along = np.sum(plus.roller_axes(plus.yaw, plus.e2) * turned, axis=1)
     np.testing.assert_allclose(np.abs(along), 1.0, atol=1e-12)
+
+
+# Free fibre cap ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("heading", [1, -1])
+def test_free_fibre_capped_on_a_near_axial_helix(heading):
+    # At 17 deg the free fibre for the contact offset would be 226 mm: capped at
+    # 200 mm, the TCP moves along the free fibre towards the touch-down point,
+    # TCP = p + R n + 200 t, at rho = sqrt((r + R)^2 + (200 sin alpha)^2) from the
+    # axis, still in the plane of the axis at -X and facing it (A = 0); E2 as P7's
+    # with the touch-down point delta' = acos((r + R) / rho) round from the TCP.
+    cap = 200.0
+    path = _helix(17, heading)
+    a = np.radians(np.abs(path.alpha))
+    assert (np.sqrt((R + OFFSET) ** 2 - (R + RADIUS) ** 2) / np.sin(a) > cap).all()
+    mp = machine_path(path, _cylinder())
+    assert mp.machine.max_free_fibre == cap and mp.capped.all()
+    np.testing.assert_allclose(mp.free_fibre_length, cap)
+    # The 200 mm lever carries the path's wiggle of 0.05 deg in alpha to the TCP.
+    rho = np.sqrt((R + RADIUS) ** 2 + (cap * np.sin(a)) ** 2)
+    x, _, z = mp.sample_tcp.T
+    np.testing.assert_allclose(x, -rho, atol=0.25)
+    np.testing.assert_allclose(z, 0.0, atol=1e-9)
+    assert np.abs(mp.yaw).max() < 1e-9
+    delta = np.arccos((R + RADIUS) / rho)
+    e2 = np.degrees(np.arctan(heading / np.tan(a) / np.cos(delta)))
+    np.testing.assert_allclose(mp.e2, e2[mp.lines], atol=0.1)
+    rate = -np.degrees(np.sin(np.radians(17)) / R)
+    assert (np.diff(mp.sample_e1) <= 0).all()
+    assert np.polyfit(path.arc_length, mp.sample_e1, 1)[0] == pytest.approx(
+        rate, rel=0.001
+    )
+    assert not mp.collision.any() and not mp.yaw_limit.any()
+    assert f"free fibre capped at {cap:g} mm on {len(mp.lines)} lines" in mp.summary()
+
+
+def test_free_fibre_cap_off_gives_the_contact_offset():
+    path = _helix(17)
+    mp = machine_path(path, _cylinder(), Machine(max_free_fibre=None))
+    assert (mp.free_fibre_length > 210.0).all()
+    # Until the TCP, 216 mm ahead, passes the cylinder's end (y 400).
+    np.testing.assert_allclose(mp.sample_tcp[:80, 0], -(R + OFFSET), atol=0.05)
+    assert not mp.capped.any() and "capped" not in mp.summary()
 
 
 # Yaw -----------------------------------------------------------------------------
@@ -347,9 +392,10 @@ def test_banana2_circuits_as_one_program(circuits, tmp_path):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="P7 open problem: the free fibre runs up to 650 mm along Banana2's body "
-    "(at one sample after the second turnaround it jumps from 183 to 630 mm, E1 by "
-    "-62 deg), and the TCP so far ahead turns back about the axis on 31 lines, "
+    reason="P7 open problem: with the free fibre capped at 200 mm (P5 ticket 5) E1 "
+    "still steps back on 23 lines (31 without the cap), by up to 1.4 deg between "
+    "samples: over Banana2's rounded ends and at low angles on the concave side of "
+    "the body the TCP, ahead of the touch-down point, turns back about the axis, "
     "though the touch-down point winds one way (test_planning_turnaround)",
 )
 def test_banana2_circuits_e1_only_decreases(circuits):
