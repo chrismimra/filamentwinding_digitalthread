@@ -121,6 +121,23 @@ def test_record_tab_records_a_run(window, tmp_path):
     assert len(recorded.frames) >= 3
 
 
+def test_a_plan_run_refuses_a_step_frame_calibration(window, tmp_path, monkeypatch):
+    _, win, run = window
+    tab = win.record
+    folder = tmp_path / "runs" / "plan_run"  # a project's new run of a plan
+    folder.mkdir(parents=True)
+    (folder / "plan.npz").write_bytes(b"")
+    monkeypatch.setattr(tab, "project_runs", lambda: True)
+    monkeypatch.setattr(tab, "run_folder", lambda: folder)
+    tab.calibration.setText(str(run.calibration_folder))  # an old (STEP) bundle
+    assert dataset.read_calibration(run.calibration_folder).frame == "step"
+
+    tab.capture_reference()
+
+    assert "calibrate with the project mandrel first" in tab.status.text()
+    assert tab.recorder is None and not folder.exists()
+
+
 def test_results_tab_shows_the_tow_viewer(window, processed_committed):
     _, win, run = window
     out, _ = processed_committed("cylinder")
@@ -251,6 +268,8 @@ def test_the_guided_window_opens_a_plan_folder_and_steps_through(window, tmp_pat
     assert not win.plan_button.isEnabled()
     assert "start point" in win.plan_button.toolTip()
     assert "plan" in win.program_button.toolTip()
+    assert not win.record.reference_button.isEnabled()  # no E1 at touch-down
+    assert "plan" in win.record.reference_button.toolTip()
     seen = [win.current_step()]
     for _ in range(4):
         win.next_button.click()
@@ -335,10 +354,12 @@ def test_the_guided_pages_plan_simulate_and_write_a_tiny_cylinder(window, tmp_pa
     assert viewer.n_steps == moves > 2
     viewer.step(1)
     assert viewer.current == 1
+    assert "write the program first" in win.record.reference_button.toolTip()
     win.program_button.click()
     _wait(app, lambda: not sim.busy())
     assert (folder / "winding.src").is_file(), sim.status.text()
     assert "Simulate" in win.ticked()
+    assert win.record.reference_button.isEnabled()  # the E1 at touch-down written
 
     plan.mode.setCurrentIndex(1)  # waypoint mode: a pick fills a new row
     plan.picked((60.0, 20.0, 0.0))

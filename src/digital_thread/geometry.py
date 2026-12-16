@@ -6,6 +6,9 @@ the nearest hit on the mandrel mesh and the normal interpolated from the CAD
 vertex normals. NaN outside the crop polygon and where the ray misses.
 It also holds the flattening lookup: which super-pixel shows each cell of
 the flattened image, and the planned path resampled on the mesh (Tow matching).
+`plan_path` (P9, package only, no notebook cell) builds the planned path of a
+plan run. Limitation: the plan lies on the built-up surface, but it is projected
+onto the bare calibration mesh; tow matching ignores the build-up.
 """
 
 from dataclasses import dataclass
@@ -15,7 +18,7 @@ import open3d as o3d
 from matplotlib.path import Path as Polygon
 
 from digital_thread import touch_down
-from digital_thread.dataset import Calibration, RunGeometry
+from digital_thread.dataset import Calibration, PlanSamples, RunGeometry
 from digital_thread.mapping import axis_frame, flat_coordinates
 
 FLAT_SPACING_MM = 0.1
@@ -31,6 +34,9 @@ class PlannedPath:
     point: np.ndarray  # (n, 3) mm
     normal: np.ndarray  # (n, 3)
     revolution: np.ndarray  # (n,) int
+    # (n,) int: ply and circuit of each point (plan runs; -1 from a tow file)
+    ply: np.ndarray | None = None
+    circuit: np.ndarray | None = None
 
 
 def camera_centre(cal: Calibration) -> np.ndarray:
@@ -171,6 +177,22 @@ def closest_points(vertices, faces, normals, points, scene=None):
     return projected, normal / np.linalg.norm(normal, axis=1, keepdims=True)
 
 
+def _resample(cal: Calibration, raw, tow_width_mm, step_mm, scene):
+    """Points of `raw` within one tow width of the mesh, the arc lengths of the kept
+    polyline, and its resampling every `step_mm` projected onto the mesh: (kept
+    mask, kept arc lengths, resampled arc lengths, points, normals)."""
+    on_mesh, _ = closest_on_mesh(cal, raw, scene)
+    kept = np.linalg.norm(on_mesh - raw, axis=1) <= tow_width_mm
+    raw = raw[kept]
+    length = np.concatenate(
+        [[0], np.cumsum(np.linalg.norm(np.diff(raw, axis=0), axis=1))]
+    )
+    s = np.arange(0.0, length[-1], step_mm)
+    dense = np.column_stack([np.interp(s, length, raw[:, i]) for i in range(3)])
+    point, normal = closest_on_mesh(cal, dense, scene)
+    return kept, length, s, point, normal
+
+
 def planned_path(
     cal: Calibration, tow_file_points, tow_width_mm: float, step_mm=PATH_STEP_MM
 ) -> PlannedPath:
@@ -179,22 +201,46 @@ def planned_path(
     Points further than one tow width from the mesh (lead-in/out) are dropped;
     the rest is resampled every `step_mm` along the polyline and projected onto
     the mesh, so a coarse file does not cut below the surface. Revolutions by
-    the touch-down model.
+    the touch-down model; ply and circuit -1.
     """
-    scene = _scene(cal)
     raw = np.asarray(tow_file_points, dtype=float)
-    on_mesh, _ = closest_on_mesh(cal, raw, scene)
-    raw = raw[np.linalg.norm(on_mesh - raw, axis=1) <= tow_width_mm]
-    length = np.concatenate(
-        [[0], np.cumsum(np.linalg.norm(np.diff(raw, axis=0), axis=1))]
-    )
-    s = np.arange(0.0, length[-1], step_mm)
-    dense = np.column_stack([np.interp(s, length, raw[:, i]) for i in range(3)])
-    point, normal = closest_on_mesh(cal, dense, scene)
+    _, _, _, point, normal = _resample(cal, raw, tow_width_mm, step_mm, _scene(cal))
     revolution = touch_down.revolution_index(
         point, cal.axis_point, cal.axis_dir, cal.touch_down_deg, cal.pin_phase_deg
     )
-    return PlannedPath(point, normal, revolution)
+    none = np.full(len(point), -1)
+    return PlannedPath(point, normal, revolution, none, none.copy())
+
+
+def plan_path(
+    cal: Calibration, samples: PlanSamples, tow_width_mm: float, step_mm=PATH_STEP_MM
+) -> PlannedPath:
+    """Plan samples (in plan order, with their E1 at touch-down) -> planned path
+    on the mesh, resampled and projected as `planned_path`.
+
+    Each resampled point carries its E1 (interpolated along the polyline) and
+    the ply and circuit of the nearest kept sample. Revolutions from E1
+    (`touch_down.revolution_from_e1`): the program starts at the first sample,
+    whose body angle sets the offset to the first pin pass.
+    """
+    raw = np.asarray(samples.point, dtype=float)
+    kept, length, s, point, normal = _resample(
+        cal, raw, tow_width_mm, step_mm, _scene(cal)
+    )
+    e1 = np.interp(s, length, samples.e1[kept])
+    first = touch_down.body_angle(raw[:1], cal.axis_point, cal.axis_dir)[0]
+    revolution = touch_down.revolution_from_e1(
+        np.r_[samples.e1[0], e1], first, cal.touch_down_deg, cal.pin_phase_deg
+    )[1:]
+    after = np.clip(np.searchsorted(length, s), 1, len(length) - 1)
+    nearest = np.where(s - length[after - 1] <= length[after] - s, after - 1, after)
+    return PlannedPath(
+        point,
+        normal,
+        revolution,
+        samples.ply[kept][nearest],
+        samples.circuit[kept][nearest],
+    )
 
 
 def _view_centre(point):

@@ -102,8 +102,9 @@ def test_tow_table_reports_the_true_deviations(table):
             )
 
 
-def test_tow_table_round_trip(tmp_path, table):
+def test_tow_table_round_trip(tmp_path, table, mandrel):
     rows, _ = table
+    rows = tow_matching.add_plan_labels([dict(r) for r in rows], mandrel[3])
     dataset.write_tow_table(tmp_path, rows)
     back = dataset.read_tow_table(tmp_path)
     assert [r["visible"] for r in back] == [r["visible"] for r in rows]

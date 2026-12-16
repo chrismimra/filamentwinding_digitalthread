@@ -141,6 +141,11 @@ def test_touch_down_model_matches_notebook():
     np.testing.assert_allclose(
         touch_down.mandrel_angle(*args), nb["mandrel_angle"](*args)
     )
+    e1 = np.r_[0.0, np.cumsum(rng.uniform(-0.7, 5, 499))]  # with steps back
+    e1_args = (e1, 151.0, 37.0, 12.0)
+    np.testing.assert_array_equal(
+        touch_down.revolution_from_e1(*e1_args), nb["revolution_from_e1"](*e1_args)
+    )
 
 
 def test_tow_matching_matches_notebook(cylinder_geometry):

@@ -323,13 +323,21 @@ class Session:
     pose: Pose | None = None
     touch_down_deg: float | None = None
     crop_polygon: np.ndarray | None = None
+    frame: str = "step"  # "cell" for a project's cell-frame mandrel
 
     def load_mandrel(self, source, axis_point=None, axis_dir=None):
-        """Mesh from a STEP file, or mesh and axis from an existing bundle folder."""
-        source = Path(source)
-        if source.is_dir():
+        """Mesh from a STEP file, mesh and axis from an existing bundle folder, or an
+        already placed (vertices, faces, normals) mesh with its axis (a project's
+        cell-frame mandrel, `PlanSession.calibration_mandrel`): the bundle's frame
+        is "cell" for a mesh tuple, the bundle's for a bundle, else "step"."""
+        self.frame = "step"
+        if isinstance(source, tuple):
+            self.mesh = tuple(np.asarray(a) for a in source)
+            self.frame = "cell"
+        elif (source := Path(source)).is_dir():
             cal = dataset.read_calibration(source)
             self.mesh = (cal.mesh_vertices, cal.mesh_faces, cal.mesh_normals)
+            self.frame = cal.frame
             axis_point = cal.axis_point if axis_point is None else axis_point
             axis_dir = cal.axis_dir if axis_dir is None else axis_dir
         else:
@@ -373,6 +381,7 @@ class Session:
             mesh_vertices=self.mesh[0],
             mesh_faces=self.mesh[1],
             mesh_normals=self.mesh[2],
+            frame=self.frame,
         )
 
     def markers_off_mesh(self):

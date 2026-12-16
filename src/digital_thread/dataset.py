@@ -1,10 +1,17 @@
 """Dataset I/O: the file interface shared by all slices.
 
 A calibration bundle is a folder with `calibration.json` and `mesh.npz`.
+`calibration.json`'s `frame` names the mandrel frame: "step" (the STEP file's;
+the default of old bundles) or "cell" (P9: a project's mandrel in the cell frame
+at home position, `PlanSession.calibration_mandrel`); only a "cell" bundle fits a
+plan run.
 A run folder holds `run.json` and one compressed raw frame per entry of the
 frame log (`<name>_raw.npz`, key `raw`, uint16, 3000 x 4096). Conversion adds
 the polarisation maps per frame (`<name>_polarisation.npz`, keys `s0`, `dolp`,
 `aolp`, float32, 1500 x 2048).
+A run of a plan project (P9) holds copies of the plan's `plan.npz` and
+`touchdown_e1.npz` (`run.json`: `plan`, `e1_file`) instead of a tow file; a
+run has a plan or a tow file, never both.
 
 Intrinsics refer to the super-pixel image (2048 x 1500), the resolution of
 S0, DoLP and AoLP. The pose maps world (STEP frame, mm) to camera
@@ -40,6 +47,7 @@ class Calibration:
     marker_size_mm: float | None = None
     intrinsic_rms_px: float | None = None
     position_rms_px: float | None = None
+    frame: str = "step"  # mandrel frame: "step" or "cell" (module docstring)
 
 
 _MESH_FIELDS = ("mesh_vertices", "mesh_faces", "mesh_normals")
@@ -59,6 +67,7 @@ def write_calibration(folder, cal: Calibration):
         "axis_dir": np.asarray(cal.axis_dir).tolist(),
         "pin_phase_deg": float(cal.pin_phase_deg),
         "touch_down_deg": float(cal.touch_down_deg),
+        "frame": cal.frame,
     }
     if cal.crop_polygon is not None:
         meta["crop_polygon"] = np.asarray(cal.crop_polygon, dtype=float).tolist()
@@ -97,6 +106,7 @@ def read_calibration(folder) -> Calibration:
                 np.array(meta["crop_polygon"]) if "crop_polygon" in meta else None
             ),
             **{key: meta.get(key) for key in _RECORD_FIELDS},
+            frame=meta.get("frame", "step"),
         )
 
 
@@ -137,6 +147,10 @@ class Run:
     # frame, and timestamps of frames dropped as pin bounces.
     missed_revolutions: list[int] = field(default_factory=list)
     dropped_bounces_s: list[float] = field(default_factory=list)
+    # A run of a plan project: the plan's `plan.npz` and `touchdown_e1.npz`
+    # copies in the run folder (then no tow file).
+    plan: str | None = None
+    e1_file: str | None = None
     folder: Path | None = None  # set when read
 
     @property
@@ -184,7 +198,12 @@ def read_run(folder) -> Run:
     meta["frames"] = [Frame(**f) for f in meta["frames"]]
     meta["polar_pattern"] = tuple(meta["polar_pattern"])
     meta["processing"] = Processing(**meta.get("processing", {}))
-    return Run(**meta, folder=folder)
+    run = Run(**meta, folder=folder)
+    if run.plan is not None and run.tow_file is not None:
+        raise ValueError(f"{folder / 'run.json'}: both a plan and a tow file")
+    if (run.plan is None) != (run.e1_file is None):
+        raise ValueError(f"{folder / 'run.json'}: a plan needs its E1 file and back")
+    return run
 
 
 def write_frame(folder, name: str, raw: np.ndarray):
@@ -306,6 +325,8 @@ TOW_TABLE_COLUMNS = (
     "delta_position_mm",
     "delta_angle_deg",
     "tow_cells",
+    "ply",  # ply and circuit of the plan in the revolution (-1: from a tow file)
+    "circuit",
 )
 
 
@@ -322,6 +343,8 @@ _TOW_TABLE_TYPES = {
     "revolution": int,
     "frame": str,
     "tow_cells": int,
+    "ply": int,
+    "circuit": int,
     "visible": lambda v: v == "True",
 }
 
@@ -400,6 +423,32 @@ def read_flat(folder, k: int) -> FlatRevolution:
             spacing=float(data["spacing"]),
             r_ref=float(data["r_ref"]),
         )
+
+
+@dataclass
+class PlanSamples:
+    """The samples of a plan run in plan order (`plan.npz` with its
+    `touchdown_e1.npz`)."""
+
+    point: np.ndarray  # (k, 3) mm
+    ply: np.ndarray  # (k,) int, -1 without plies (waypoint plan)
+    circuit: np.ndarray  # (k,) int, -1 without plies
+    e1: np.ndarray  # (k,) deg at touch-down, the program start at 0
+
+
+def read_plan_samples(run: Run) -> PlanSamples:
+    """The plan samples of a plan run: points (`path_points`), ply and circuit
+    (plies plan) from `plan.npz`, E1 from `touchdown_e1.npz`."""
+    with np.load(run.folder / run.plan) as data:
+        point = np.asarray(data["path_points"], dtype=float)
+        none = np.full(len(point), -1)
+        ply = data["ply"].astype(int) if "ply" in data.files else none
+        circuit = data["circuit"].astype(int) if "circuit" in data.files else none
+    with np.load(run.folder / run.e1_file) as data:
+        e1 = np.asarray(data["e1"], dtype=float)
+    if len(e1) != len(point):
+        raise ValueError(f"{run.e1_file}: {len(e1)} E1 values for {len(point)} samples")
+    return PlanSamples(point, ply, circuit, e1)
 
 
 PATH_HEADER = "Point number,X-coordinate (mm),Y-coordinate (mm),Z-coordinate (mm)"

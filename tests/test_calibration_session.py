@@ -70,6 +70,27 @@ def test_session_writes_a_bundle_that_processes(truth, tmp_path):
     assert [r["revolution"] for r in rows] == [0]
 
 
+def test_a_bundle_records_the_frame_of_its_mandrel(truth, tmp_path):
+    old = IMAGES / truth["calibration"]  # a bundle without a frame: "step"
+    assert "frame" not in json.loads((old / "calibration.json").read_text())
+    assert dataset.read_calibration(old).frame == "step"
+    session = calibration.Session(
+        board_images=[np.zeros((1500, 2048), np.uint8)],
+        intrinsics=SimpleNamespace(K=np.eye(3), distortion=np.zeros(5)),
+    )
+    session.load_mandrel(old)
+    assert session.calibration_so_far().frame == "step"
+
+    cal = dataset.read_calibration(old)
+    mesh = (cal.mesh_vertices, cal.mesh_faces, cal.mesh_normals)
+    session.load_mandrel(mesh, cal.axis_point, cal.axis_dir)  # a project's mandrel
+    dataset.write_calibration(tmp_path / "cell", session.calibration_so_far())
+
+    assert dataset.read_calibration(tmp_path / "cell").frame == "cell"
+    session.load_mandrel(tmp_path / "cell")  # mesh and axis from the cell bundle
+    assert session.frame == "cell"
+
+
 def test_calibration_tab_runs_the_steps(cylinder_geometry, truth, tmp_path):
     app = QApplication.instance() or QApplication([])
     store = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)

@@ -6,16 +6,21 @@ and input errors raised with their key or row. The mandrel is a tiny open cylind
 (r 50 about +Y, 24 facets, 10 mm mesh), so building its surface is cheap. The plans
 (ticket 2) run on a longer one (L 150, 48 facets, 5 mm mesh) at mu 1.0, as P5's
 tests: one helical ply of two circuits, and two waypoints; each is planned once per
-module, and a cancelled plan is checked to write nothing.
+module, and a cancelled plan is checked to write nothing. P9 ticket 3: the program
+comes with the E1 at touch-down per plan sample, which Record needs and a new plan
+makes stale.
 """
 
+import hashlib
 import json
+from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import open3d as o3d
 import pytest
 
-from digital_thread.dataset import EXPORT_FOLDER
+from digital_thread.dataset import EXPORT_FOLDER, Run, read_plan_samples
 from digital_thread.planning import surface as surface_module
 from digital_thread.planning.cell import Machine
 from digital_thread.planning.kuka import read_program
@@ -397,3 +402,198 @@ def test_the_program_is_written_from_the_saved_plan(planned, request):
         return p.path.points if isinstance(p, Plan) else p.points
 
     np.testing.assert_allclose(points(reopened.load_plan()), points(plan))
+
+
+# E1 at touch-down (P9 ticket 3) -----------------------------------------------------
+
+
+def test_the_e1_at_touch_down_is_written_with_the_program(tmp_path):
+    session, plan, _ = _planned(tmp_path, "plies")
+    assert not (tmp_path / "touchdown_e1.npz").exists()
+    assert "write the program first" in session.available()["record"][0]
+
+    file = session.write_program()
+
+    assert (tmp_path / "touchdown_e1.npz").is_file()
+    assert session.available()["record"] == []
+    touchdown = PlanSession(tmp_path).touchdown_e1()  # read back
+    e1, mp = touchdown["e1"], session.machine_path()
+    assert e1.shape == (len(plan.path.points),)  # one per plan sample
+    assert touchdown["e1_sign"] == mp.machine.e1_sign
+    assert touchdown["start_body_angle"] == pytest.approx(mp.start_body_angle)
+    # A helical ply winds E1 down (e1_sign -1): monotonic but for sub-degree steps
+    # back on the faceted cylinder (the machine path's e1_increase lines).
+    assert e1[-1] < -360.0
+    assert np.all(e1 - np.minimum.accumulate(e1) < 1.0)
+    np.testing.assert_allclose(e1[mp.lines], mp.e1)
+    program_e1 = read_program(file).positions[:, 6]
+    nearest = np.abs(program_e1[None, :] - mp.e1[:, None]).min(axis=1)
+    assert nearest.max() < 1e-3  # the program's E1 at its lines' samples
+
+    run = session.new_run()  # a run of the plan: processed from its copies
+    for name in ("plan.npz", "touchdown_e1.npz"):
+        assert (run / name).read_bytes() == (tmp_path / name).read_bytes()
+    samples = read_plan_samples(
+        Run(
+            "r",
+            "",
+            None,
+            6.35,
+            (0, 0, 0, 0),
+            {},
+            1.0,
+            plan="plan.npz",
+            e1_file="touchdown_e1.npz",
+            folder=run,
+        )
+    )
+    np.testing.assert_array_equal(samples.e1, e1)
+    np.testing.assert_array_equal(samples.circuit, plan.circuit)
+
+    session.plies = [{**PLIES[0], "circuits": 1}]
+    session.plan()  # a new plan.npz: the E1 angles are stale
+
+    assert session.touchdown_e1() is None
+    assert "write the program first" in session.available()["record"][0]
+    assert not any(session.new_run().iterdir())  # no stale plan in a new run
+
+
+def test_the_e1_file_is_current_only_with_its_program(tmp_path, monkeypatch):
+    from digital_thread.planning import session as session_module
+
+    session, _, _ = _planned(tmp_path, "plies")
+    program = session.write_program()
+    first = (tmp_path / "touchdown_e1.npz").read_bytes()
+
+    session.machine = replace(session.machine, hang_up=(-160.0, 400.0, 0.0, 0.0))
+    session.write_program()  # another program of the same plan: a fresh E1 file
+
+    assert (tmp_path / "touchdown_e1.npz").read_bytes() != first
+    assert (
+        session.touchdown_e1()["program_sha256"]
+        == hashlib.sha256(program.read_bytes()).hexdigest()
+    )
+    program.write_text(program.read_text() + "\n;edited\n")  # by hand: stale
+    assert session.touchdown_e1() is None
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_module, "_save_touchdown", fail)
+    with pytest.raises(OSError):
+        session.write_program()  # the program written, its E1 file not
+
+    assert program.is_file()
+    assert not (tmp_path / "touchdown_e1.npz").exists()
+    assert session.touchdown_e1() is None
+
+
+def test_record_needs_a_plan_first(tmp_path):
+    assert _filled(tmp_path).available()["record"] == ["plan"]
+
+
+# Cell frame (P9 ticket 1) -----------------------------------------------------------
+
+
+def test_the_surface_lies_in_the_cell_frame_at_the_y_distance(tmp_path):
+    session = _filled(tmp_path)
+    at_zero = session.surface()
+    session.mandrel = Mandrel(
+        session.mandrel.file, *AXIS, 20.0, (5.0, 55.0), 10.0, y_distance=40.0
+    )
+
+    shifted = session.surface()
+
+    np.testing.assert_allclose(shifted.axis_point, [0.0, 40.0, 0.0])
+    np.testing.assert_allclose(shifted.axis_dir, [0.0, 1.0, 0.0])
+    np.testing.assert_allclose(shifted.vertices, at_zero.vertices + [0, 40.0, 0])
+    np.testing.assert_allclose(shifted.vertex_normals, at_zero.vertex_normals)
+
+
+def test_a_reversed_axis_is_placed_on_cell_y_with_body_angle_zero_on_x(tmp_path):
+    session = _filled(tmp_path)
+    point, direction = (0.0, 60.0, 0.0), (0.0, -1.0, 0.0)  # the far end, inwards
+    session.mandrel = Mandrel(
+        session.mandrel.file, point, direction, None, None, 10.0, 7.0
+    )
+
+    s = session.surface()
+
+    np.testing.assert_allclose(s.axis_point, [0.0, 7.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(s.axis_dir, [0.0, 1.0, 0.0], atol=1e-12)
+    # STEP -Y onto cell +Y, body angle 0 (STEP +X) onto cell +X, so body angle 90
+    # (STEP -Y x X = +Z) onto cell Y x X = -Z: a half turn about X.
+    rel = (
+        surface_module.build_surface(
+            session.mandrel.file, (point, direction), None, mesh_size=10.0
+        ).vertices
+        - point
+    )
+    expected = np.column_stack([rel[:, 0], 7.0 - rel[:, 1], -rel[:, 2]])
+    np.testing.assert_allclose(s.vertices, expected, atol=1e-9)
+
+
+def test_an_old_project_opens_with_the_machine_y_offset_as_y_distance(tmp_path):
+    mandrel = {"file": "cylinder.stl", "axis_point": [0, 0, 0], "axis_dir": [0, 1, 0]}
+    (tmp_path / "project.json").write_text(
+        json.dumps({"mode": "plies", "mandrel": mandrel}), encoding="utf-8"
+    )
+    assert PlanSession(tmp_path).mandrel.y_distance == 0.0
+
+    (tmp_path / "machine.json").write_text(
+        json.dumps({"y_offset": 12.0}), encoding="utf-8"
+    )
+    session = PlanSession(tmp_path)
+    assert session.mandrel.y_distance == 12.0
+    assert "y_offset" not in session.machine_texts()  # an Import input now
+
+    session.save()
+    project = json.loads((tmp_path / "project.json").read_text(encoding="utf-8"))
+    assert project["mandrel"]["y_distance"] == 12.0
+
+
+def test_a_y_distance_shifts_the_plan_and_the_program_tcp_along_y(
+    plies_planned, tmp_path
+):
+    d = 40.0
+    base, plan, _ = plies_planned
+    session = _ready(tmp_path / "shifted", "plies")
+    m = session.mandrel
+    session.mandrel = Mandrel(m.file, *AXIS, None, None, m.mesh_size, y_distance=d)
+    session.start = [50.0, 75.0 + d, 0.0]
+
+    shifted = session.plan()
+
+    shift = np.array([0.0, d, 0.0])
+    np.testing.assert_allclose(shifted.path.points, plan.path.points + shift, atol=1e-6)
+    a, b = base.machine_path(), session.machine_path()
+    assert len(a.lines) == len(b.lines)
+    np.testing.assert_allclose(b.tcp, a.tcp + shift, atol=1e-6)
+    for name in ("e1", "e2", "yaw"):
+        np.testing.assert_allclose(getattr(b, name), getattr(a, name), atol=1e-6)
+
+
+def test_a_calibration_from_the_project_is_the_step_mesh_in_the_cell_frame(
+    tmp_path,
+):
+    from digital_thread import calibration
+
+    step = Path(__file__).parents[1] / "demoData" / "WindingDummieY.step"
+    from_step = calibration.Session()
+    from_step.load_mandrel(step, *AXIS)
+    session = PlanSession(tmp_path)
+    session.mandrel = Mandrel(step, *AXIS)
+    at_zero = calibration.Session()
+    at_zero.load_mandrel(*session.calibration_mandrel())
+    session.mandrel = Mandrel(step, *AXIS, y_distance=40.0)
+    shifted = calibration.Session()
+    shifted.load_mandrel(*session.calibration_mandrel())
+
+    assert len(at_zero.mesh[1]) == len(from_step.mesh[1])
+    for a, b in zip(at_zero.mesh, from_step.mesh, strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-9)
+    np.testing.assert_allclose(shifted.mesh[0], at_zero.mesh[0] + [0, 40.0, 0])
+    np.testing.assert_array_equal(shifted.mesh[1], at_zero.mesh[1])
+    np.testing.assert_allclose(shifted.mesh[2], at_zero.mesh[2])
+    np.testing.assert_allclose(shifted.axis_point, at_zero.axis_point + [0, 40.0, 0])
+    np.testing.assert_allclose(shifted.axis_dir, at_zero.axis_dir)

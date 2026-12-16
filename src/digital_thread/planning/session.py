@@ -6,9 +6,22 @@ writes them in the files the notebook and a text editor use too:
 - `waypoints.csv`: the waypoint rows (X, Y, Z, turnaround, wraps);
 - `machine.json`: the `Machine`;
 - `project.json`: the mandrel inputs (file, axis, non-wind radius and range, mesh
-  size) and the mode, which no planner file holds;
+  size, Y distance) and the mode, which no planner file holds;
 - `surface.npz` (the surface cache of `build_surface`), `plan.npz`, the program
-  `winding.src`, `runs/`.
+  `winding.src`, `touchdown_e1.npz`, `runs/`.
+`touchdown_e1.npz` (P9, written by `write_program()` next to the program): `e1`
+(k,) float, deg: the E1 at which each of the k samples of `plan.npz` (same order)
+touches down under the roller (`MachinePath.sample_e1`; the program lines take the
+values of their samples); `start_body_angle` (deg, the machine e1_offset of the
+program); `e1_sign` (the machine's); `plan_sha256` and `program_sha256` (hex
+SHA-256 of `plan.npz`'s and `winding.src`'s bytes). It is current only while both
+fingerprints match (`touchdown_e1()`); `write_program()` removes the old one first,
+so a failed write leaves none. Record needs it.
+Cell frame (P9): `surface()` is the mandrel in BASE 1 at home position (E1 = 0):
+the winding axis on +Y through (0, Y distance, 0), body angle 0 on +X. The start
+point, the waypoints, `plan.npz` and the machine path are in this frame; the
+machine path only turns the mandrel by E1 about its axis. An old project without
+the Y distance takes `machine.json`'s `y_offset` (or 0).
 `available()` says per step function what data is missing and `done()` per step
 whether its outputs exist (`processed(run)` per run); planner ValueErrors are
 raised as `InputError` with the key or the waypoint row they name. `plan()` runs the
@@ -23,19 +36,21 @@ waypoint row), `move_waypoint` reorders the rows, `machine_texts` and
 
 import contextlib
 import csv
+import functools
+import hashlib
 import json
 import os
 import re
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
 from digital_thread.dataset import EXPORT_FOLDER
-from digital_thread.planning.cell import Machine
+from digital_thread.planning.cell import Machine, cell_transform
 from digital_thread.planning.engine import Cancelled, TowPath
 from digital_thread.planning.surface import TOW_WIDTH, Surface, build_surface
 
@@ -43,7 +58,11 @@ MODES = ("plies", "waypoints")
 WAYPOINT_COLUMNS = ("X", "Y", "Z", "turnaround", "wraps")
 RUN_NAME = "%Y-%m-%d_%H-%M-%S"
 PROGRAM = "winding"  # the program's name: `winding.src` in the plan folder
+TOUCHDOWN = "touchdown_e1.npz"  # E1 at touch-down per plan sample, with the program
+NO_TOUCHDOWN = "E1 at touch-down (write the program first)"
 MACHINE_KEYS = tuple(f.name for f in fields(Machine))
+# The machine form: without y_offset, which is the mandrel's Y distance now
+MACHINE_FORM_KEYS = tuple(k for k in MACHINE_KEYS if k != "y_offset")
 
 PLY_COLUMNS = ("type", "alpha", "priority", "landing", "circuits", "range")
 
@@ -63,7 +82,9 @@ class InputError(ValueError):
 @dataclass(frozen=True)
 class Mandrel:
     """The mandrel inputs of `build_surface`: file (STEP or STL), winding axis (point
-    and direction), non-wind radius and axial range (None: none), mesh size (mm)."""
+    and direction, STEP frame), non-wind radius and axial range (None: none), mesh
+    size (mm), and the Y distance (mm) of the axis point from BASE 1's origin along
+    its Y axis (the cell frame's placement)."""
 
     file: Path | None = None
     axis_point: tuple | None = None
@@ -71,6 +92,7 @@ class Mandrel:
     r_nonwind: float | None = None
     nonwind_range: tuple | None = None
     mesh_size: float = 5.0
+    y_distance: float = 0.0
 
     def __post_init__(self):
         def floats(v):
@@ -85,6 +107,7 @@ class Mandrel:
             self, "r_nonwind", None if self.r_nonwind is None else float(self.r_nonwind)
         )
         set_(self, "mesh_size", float(self.mesh_size))
+        set_(self, "y_distance", float(self.y_distance))
 
 
 @dataclass(frozen=True)
@@ -103,7 +126,7 @@ class Material:
 
 @dataclass
 class WaypointRow:
-    """A row of the waypoint table: STEP-frame point (mm), turnaround mark and the
+    """A row of the waypoint table: cell-frame point (mm), turnaround mark and the
     wraps of the segment to the next waypoint."""
 
     x: float
@@ -137,10 +160,12 @@ class PlanSession:
         self.folder = Path(folder)
         self._surface = None
         self._plan = self._machine_path = None
+        self.machine = Machine.load(self.folder / "machine.json")
         project = self._read_json("project.json")
         mandrel = dict(project.get("mandrel", {}))
         if mandrel.get("file") is not None:
             mandrel["file"] = self.folder / mandrel["file"]
+        mandrel.setdefault("y_distance", self.machine.y_offset)  # an old project
         self.mandrel = Mandrel(**mandrel)
         self.mode = project.get("mode", "plies")
         winding = self._read_json("winding.json")
@@ -154,7 +179,6 @@ class PlanSession:
         )
         self.start = winding.get("start")
         self.plies = list(winding.get("plies", []))
-        self.machine = Machine.load(self.folder / "machine.json")
         machine = self._read_json("machine.json")
         self._machine_other = {
             k: v for k, v in machine.items() if k not in MACHINE_KEYS
@@ -208,14 +232,17 @@ class PlanSession:
     # Form texts (the app's fields) -------------------------------------------------
 
     def machine_texts(self) -> dict:
-        """Per `Machine` field, its value as the text of a form field."""
-        return {k: text_of(getattr(self.machine, k)) for k in MACHINE_KEYS}
+        """Per `Machine` field but y_offset (the mandrel's Y distance), its value as
+        the text of a form field."""
+        return {k: text_of(getattr(self.machine, k)) for k in MACHINE_FORM_KEYS}
 
     def set_machine_texts(self, texts):
         """Set the machine from form texts (`machine_texts`); InputError with the
-        key `machine.<field>`."""
-        values = {}
+        key `machine.<field>`; y_offset is kept."""
+        values = {"y_offset": self.machine.y_offset}
         for f in fields(Machine):
+            if f.name not in MACHINE_FORM_KEYS:
+                continue
             text, key = texts.get(f.name, ""), f"machine.{f.name}"
             if isinstance(f.default, str):
                 values[f.name] = text.strip()
@@ -238,7 +265,7 @@ class PlanSession:
             ) from None
 
     def snap(self, point) -> tuple:
-        """The point of the winding surface nearest to `point` (mm, STEP frame)."""
+        """The point of the winding surface nearest to `point` (mm, cell frame)."""
         from digital_thread.geometry import closest_points
 
         s = self.surface()
@@ -248,8 +275,10 @@ class PlanSession:
     # Surface ------------------------------------------------------------------------
 
     def surface(self) -> Surface:
-        """The winding surface of the mandrel inputs, built or loaded from the plan
-        folder's cache (`surface.npz`). InputError naming missing mandrel inputs."""
+        """The winding surface of the mandrel inputs in the cell frame at home
+        position (`home_transform`), built or loaded from the plan folder's cache
+        (`surface.npz`, STEP frame) and kept placed. InputError naming missing
+        mandrel inputs."""
         missing = self._missing_surface()
         if missing:
             raise InputError(f"the surface needs: {', '.join(missing)}", key="mandrel")
@@ -265,8 +294,30 @@ class PlanSession:
                 m.mesh_size,
                 cache=self.folder,
             )
-            self._surface = key, surface
+            self._surface = key, placed(surface, home_transform(m))
         return self._surface[1]
+
+    def calibration_mandrel(self):
+        """The mandrel of the monitoring calibration: ((vertices, faces, normals),
+        axis point, axis direction) of the full STEP mesh as the calibration loads
+        it (`step_to_mesh`), moved by `home_transform` into the cell frame at home
+        position, so the camera pose and everything downstream are in cell-frame
+        mandrel coordinates. InputError if the mandrel inputs are missing."""
+        missing = self._missing_surface()
+        if missing:
+            raise InputError(f"the mandrel needs: {', '.join(missing)}", key="mandrel")
+        from digital_thread.step_import import step_to_mesh
+
+        m = self.mandrel
+        vertices, faces, normals = step_to_mesh(m.file)
+        transform = home_transform(m)
+        r, t = transform[:3, :3], transform[:3, 3]
+        direction = np.asarray(m.axis_dir, float)
+        return (
+            (vertices @ r.T + t, faces, normals @ r.T),
+            np.asarray(m.axis_point, float) @ r.T + t,
+            direction / np.linalg.norm(direction) @ r.T,
+        )
 
     # Plan and program ---------------------------------------------------------------
 
@@ -312,27 +363,33 @@ class PlanSession:
         return self._plan
 
     def machine_path(self):
-        """The machine path (`cell.machine_path`) of the plan on the surface with
-        the session's machine; a plies plan is checked on the surfaces its parts
-        were marched on. InputError without a plan."""
+        """The machine path (`cell.machine_path`) of the plan on the cell-frame
+        surface with the session's machine, placed so that it only turns the
+        mandrel by E1 about its axis (y_offset the Y distance, no axis flip); a
+        plies plan is checked on the surfaces its parts were marched on.
+        InputError without a plan."""
         from digital_thread.planning.cell import machine_path
         from digital_thread.planning.plies import Plan
 
         plan = self.load_plan()
         if plan is None:
             raise InputError("the machine path needs a plan", key="plan")
-        if self._machine_path is None or self._machine_path[0] != self.machine:
+        key = self.machine, self.mandrel
+        if self._machine_path is None or self._machine_path[0] != key:
             surface = self.surface()
+            machine = replace(
+                self.machine, y_offset=self.mandrel.y_distance, axis_flip=False
+            )
             if isinstance(plan, Plan):
                 mp = machine_path(
                     plan.path,
                     surface,
-                    self.machine,
+                    machine,
                     check_surfaces=plan.marched_on(surface),
                 )
             else:
-                mp = machine_path(plan, surface, self.machine)
-            self._machine_path = self.machine, mp
+                mp = machine_path(plan, surface, machine)
+            self._machine_path = key, mp
         return self._machine_path[1]
 
     def write_program(self) -> Path:
@@ -344,24 +401,48 @@ class PlanSession:
 
         mp, plan = self.machine_path(), self.load_plan()
         plan = plan if isinstance(plan, Plan) else None
-        return write_program(mp, self.folder, PROGRAM, plan=plan)
+        (self.folder / TOUCHDOWN).unlink(missing_ok=True)
+        file = write_program(mp, self.folder, PROGRAM, plan=plan)
+        _save_touchdown(mp, self.folder / "plan.npz", file, self.folder / TOUCHDOWN)
+        return file
+
+    def touchdown_e1(self):
+        """The current `touchdown_e1.npz` as a dict (e1, start_body_angle, e1_sign,
+        plan_sha256, program_sha256); None without it or when it is of another
+        `plan.npz` or `winding.src`."""
+        file, plan = self.folder / TOUCHDOWN, self.folder / "plan.npz"
+        program = self.folder / f"{PROGRAM}.src"
+        if not (file.is_file() and plan.is_file() and program.is_file()):
+            return None
+        with np.load(file) as data:
+            values = {k: data[k] for k in data.files}
+        for key, source in (("plan_sha256", plan), ("program_sha256", program)):
+            if key not in values or str(values[key]) != _sha256(source):
+                return None
+            values[key] = str(values[key])
+        values["start_body_angle"] = float(values["start_body_angle"])
+        values["e1_sign"] = int(values["e1_sign"])
+        return values
 
     # Checks -------------------------------------------------------------------------
 
     def available(self) -> dict:
         """Per step function, the list of its missing data (empty: available):
-        surface, plan, machine_path, write_program, results."""
+        surface, plan, machine_path, write_program, record (the E1 at touch-down of
+        the current plan), results."""
         surface = self._missing_surface()
         if self.mode == "waypoints":
             mode = [] if len(self.waypoints) >= 2 else ["two waypoints"]
         else:
             mode = ["start point"] * (self.start is None) + ["plies"] * (not self.plies)
         planned = [] if (self.folder / "plan.npz").is_file() else ["plan"]
+        touchdown = [] if self.touchdown_e1() is not None else [NO_TOUCHDOWN]
         return {
             "surface": surface,
             "plan": surface + mode,
             "machine_path": planned,
             "write_program": planned,
+            "record": planned or touchdown,
             "results": [] if self.runs() else ["recorded runs"],
         }
 
@@ -399,13 +480,18 @@ class PlanSession:
     # Runs -------------------------------------------------------------------------
 
     def new_run(self) -> Path:
-        """A new, empty run folder `runs/<date-time>/` of the plan folder."""
+        """A new run folder `runs/<date-time>/` of the plan folder; with a plan and
+        its current E1 at touch-down, it holds copies of `plan.npz` and
+        `touchdown_e1.npz` (the run is processed from them), else it is empty."""
         base = self.folder / "runs" / datetime.now().strftime(RUN_NAME)
         run, n = base, 1
         while run.exists():
             n += 1
             run = base.with_name(f"{base.name}_{n}")
         run.mkdir(parents=True)
+        if self.touchdown_e1() is not None:
+            for name in ("plan.npz", TOUCHDOWN):
+                shutil.copyfile(self.folder / name, run / name)
         return run
 
     def runs(self) -> list:
@@ -461,6 +547,43 @@ class PlanSession:
     def _write_json(self, name, data):
         text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
         (self.folder / name).write_text(text, encoding="utf-8")
+
+
+def home_transform(mandrel) -> np.ndarray:
+    """4x4 STEP -> cell frame (BASE 1) transform of the mandrel at home position:
+    `cell_transform` at E1 = 0 with no E1 offset, no axis flip and the eye side
+    +X, so the winding axis lies on +Y through (0, y_distance, 0) and body angle 0
+    on +X. An axis along +Y through the STEP origin with Y distance 0: identity."""
+    m = mandrel
+    return cell_transform(
+        m.axis_point, m.axis_dir, m.y_distance, False, 0.0, -1, 1, 0.0
+    )
+
+
+def placed(surface, transform) -> Surface:
+    """The surface moved by a rigid 4x4 transform: points, directions and normals
+    (curvatures, stations along the axis and the rest unchanged)."""
+    r, t = transform[:3, :3], transform[:3, 3]
+
+    def point(x):
+        return np.asarray(x, float) @ r.T + t
+
+    def vector(x):
+        return np.asarray(x, float) @ r.T
+
+    s = surface
+    return replace(
+        s,
+        vertices=point(s.vertices),
+        axis_point=point(s.axis_point),
+        spine_centroids=point(s.spine_centroids),
+        axis_dir=vector(s.axis_dir),
+        vertex_normals=vector(s.vertex_normals),
+        face_normals=vector(s.face_normals),
+        d1=vector(s.d1),
+        spine_tangents=vector(s.spine_tangents),
+        face_tangents=vector(s.face_tangents),
+    )
 
 
 def numbers(text, key, count=None):
@@ -588,6 +711,37 @@ def _save_plan(plan, file):
             np.savez_compressed(written, meta=np.array(text), **arrays)
         else:
             written = plan.save(tmp)
+        os.replace(written, file)
+
+
+@functools.lru_cache(maxsize=8)
+def _sha256_of(file, mtime_ns, size):
+    digest = hashlib.sha256()
+    with open(file, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256(file) -> str:
+    """Hex SHA-256 of a file's bytes, hashed again only when it changed."""
+    stat = Path(file).stat()
+    return _sha256_of(str(file), stat.st_mtime_ns, stat.st_size)
+
+
+def _save_touchdown(machine_path, plan_file, program_file, file):
+    """Write `touchdown_e1.npz` (module docstring) of a machine path of the plan in
+    `plan_file` and its program `program_file`, through a temporary file."""
+    with tempfile.TemporaryDirectory(dir=Path(file).parent) as tmp:
+        written = Path(tmp) / Path(file).name
+        np.savez(
+            written,
+            e1=np.asarray(machine_path.sample_e1, dtype=float),
+            start_body_angle=np.float64(machine_path.start_body_angle),
+            e1_sign=np.int64(machine_path.machine.e1_sign),
+            plan_sha256=np.array(_sha256(plan_file)),
+            program_sha256=np.array(_sha256(program_file)),
+        )
         os.replace(written, file)
 
 

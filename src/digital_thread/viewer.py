@@ -100,6 +100,8 @@ class TowViewer:
             f"Crossing point: ({xyz}) mm",
             f"Planned angle: {row['planned_angle_deg']:.2f} deg",
         ]
+        if row.get("ply", -1) >= 0:  # a plan run (older tables lack the columns)
+            lines.append(f"Ply {row['ply']}, circuit {row['circuit']}")
         if not row["visible"]:
             lines.append("Crossing point not visible")
         elif np.isnan(row["delta_position_mm"]):

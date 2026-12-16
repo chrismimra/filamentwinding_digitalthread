@@ -1,6 +1,10 @@
 """Process a finished run (slices 4-7) into an export package.
 
 Command: `uv run python -m digital_thread.process <run_folder> [<out_folder>]`
+
+Package only (no notebook cell). A plan run (P9) takes its planned path from the
+run's plan copy and E1 angles (`dataset.read_plan_samples`, `geometry.plan_path`);
+an older run from its tow file.
 """
 
 import argparse
@@ -37,6 +41,17 @@ def run_geometry(cal, out):
     return geo
 
 
+def planned_path(run, cal):
+    """The run's planned path: from its plan (revolutions from E1) or its tow file."""
+    if run.plan is not None:
+        return geometry.plan_path(cal, dataset.read_plan_samples(run), run.tow_width_mm)
+    if run.tow_file is None:
+        raise ValueError(f"{run.folder}: the run has neither a plan nor a tow file")
+    return geometry.planned_path(
+        cal, dataset.read_path(run.folder / run.tow_file), run.tow_width_mm
+    )
+
+
 def process_run(run_folder, out_folder=None, progress=None) -> Path:
     """Conversion, Mapping, Tow matching and export of a finished run.
     All derived files go to `out_folder` (default: the run folder).
@@ -58,10 +73,9 @@ def process_run(run_folder, out_folder=None, progress=None) -> Path:
         if progress is not None:
             progress(done, len(run.frames))
 
-    planned = geometry.planned_path(
-        cal, dataset.read_path(run.folder / run.tow_file), run.tow_width_mm
-    )
+    planned = planned_path(run, cal)
     rows = tow_matching.tow_table(run, cal, geo, planned, fibre)
+    tow_matching.add_plan_labels(rows, planned)
     dataset.write_tow_table(out, rows)
 
     flats, overlays = {}, {}
@@ -94,6 +108,7 @@ def process_run(run_folder, out_folder=None, progress=None) -> Path:
         "part": run.calibration_folder.parent.name,
         "calibration": run.calibration,
         "tow_file": run.tow_file,
+        "plan": run.plan,
         "tow_width_mm": run.tow_width_mm,
         "processing": asdict(run.processing),
         "camera": {

@@ -35,3 +35,20 @@ def revolution_index(points, axis_point, axis_dir, touch_down_deg, pin_phase_deg
     """Revolution k in which each point is laid (k = 0 for the first point)."""
     theta = mandrel_angle(points, axis_point, axis_dir, touch_down_deg, pin_phase_deg)
     return np.floor(theta / 360.0).astype(int)
+
+
+def revolution_from_e1(e1_deg, first_body_angle_deg, touch_down_deg, pin_phase_deg):
+    """Revolution k of each point from the E1 (deg) at which it is laid (plan runs).
+
+    e1_deg[0] is the program start, where the first plan sample (body angle
+    first_body_angle_deg) touches down. The mandrel turns one way, so its
+    rotation since the start is R = running maximum of |E1 - E1[0]| (small E1
+    steps back, e.g. on faceted meshes, never count twice). The first point lies
+    at theta_0 = (touch-down - phi_0 - pin phase) mod 360 as in `mandrel_angle`,
+    each point at theta = theta_0 + R, in revolution floor(theta / 360). With a
+    constant touch-down angle R = phi_0 - phi and this equals `revolution_index`;
+    where the touch-down angle varies (turnarounds) E1 counts the real turns."""
+    e1 = np.asarray(e1_deg, dtype=float)
+    rotation = np.maximum.accumulate(np.abs(e1 - e1[0]))
+    first = np.mod(touch_down_deg - first_body_angle_deg - pin_phase_deg, 360.0)
+    return np.floor((first + rotation) / 360.0).astype(int)

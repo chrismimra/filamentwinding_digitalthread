@@ -193,3 +193,24 @@ def tow_table(run, cal, geo, planned, fibre_maps):
         )
         k += 1
     return rows
+
+
+# Package only (not in the notebook) -----------------------------------------------
+
+
+def plan_label(values, in_revolution):
+    """Most frequent ply or circuit of a revolution's planned points (the lowest
+    on a tie); -1 from a tow file (no labels) or for a revolution without points."""
+    if values is None or not in_revolution.any():
+        return -1
+    labels, counts = np.unique(values[in_revolution], return_counts=True)
+    return int(labels[counts.argmax()])
+
+
+def add_plan_labels(rows, planned):
+    """Adds the ply and circuit of the plan (`plan_label`) to each `tow_table` row."""
+    for row in rows:
+        in_revolution = planned.revolution == row["revolution"]
+        row["ply"] = plan_label(planned.ply, in_revolution)
+        row["circuit"] = plan_label(planned.circuit, in_revolution)
+    return rows

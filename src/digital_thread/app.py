@@ -18,6 +18,7 @@ import argparse
 import functools
 import inspect
 import re
+import shutil
 import sys
 import threading
 import time
@@ -381,6 +382,7 @@ class CalibrationTab(QWidget):
         load_images.clicked.connect(lambda: self.load_images(self.image_folder.text()))
 
         mandrel_row, self.mandrel = path_field("STEP file or calibration bundle", False)
+        self.mandrel.setPlaceholderText("Empty: the project's mandrel (cell frame)")
         self.load_mandrel_button = touch_button("Load mandrel")
         self.load_mandrel_button.clicked.connect(self.load_mandrel)
         axis_point_row, self.axis_point = vector_fields((0, 0, 0))
@@ -606,13 +608,20 @@ class CalibrationTab(QWidget):
 
     @reported
     def load_mandrel(self):
+        """The project's cell-frame mandrel when the field is empty and the open
+        project has one; else the STEP file or bundle of the field."""
+        project = self.window.session
+        if not self.mandrel.text().strip() and project is not None:
+            self.session.load_mandrel(*project.calibration_mandrel())
+            self._show_axis()
+            self.status.setText(
+                f"Project mandrel (cell frame): {len(self.session.mesh[1])} triangles"
+            )
+            return
         source = Path(self.mandrel.text())
         if source.is_dir():  # an existing bundle: its mesh and axis
             self.session.load_mandrel(source)
-            for box, v in zip(self.axis_point, self.session.axis_point, strict=True):
-                box.setValue(v)
-            for box, v in zip(self.axis_dir, self.session.axis_dir, strict=True):
-                box.setValue(v)
+            self._show_axis()
         elif self.window.share is not None:  # gmsh runs on the processing station
             if not source.is_file():
                 raise ValueError(f"{source} is not a file")
@@ -623,6 +632,12 @@ class CalibrationTab(QWidget):
             direction = [box.value() for box in self.axis_dir]
             self.session.load_mandrel(source, point, direction)
         self.status.setText(f"Mesh: {len(self.session.mesh[1])} triangles")
+
+    def _show_axis(self):
+        for box, v in zip(self.axis_point, self.session.axis_point, strict=True):
+            box.setValue(v)
+        for box, v in zip(self.axis_dir, self.session.axis_dir, strict=True):
+            box.setValue(v)
 
     @reported
     def solve_position(self):
@@ -805,8 +820,8 @@ class RecordTab(QWidget):
         try:
             self._start(folder, cal_folder, cal)
         except Exception:
-            if self.project_runs() and not any(folder.iterdir()):
-                folder.rmdir()  # no empty run left in the project
+            if self.project_runs() and not (folder / "run.json").exists():
+                shutil.rmtree(folder)  # no empty run left in the project
             raise
 
     def _start(self, folder, cal_folder, cal):
@@ -821,13 +836,22 @@ class RecordTab(QWidget):
         store.setValue("calibration", str(cal_folder))
         store.setValue("tow_file", self.tow_file.text())
         store.setValue("period", self.period.value())
+        planned = self.project_runs() and (folder / "plan.npz").is_file()
+        if planned and cal.frame != "cell":  # the plan's E1 needs the cell frame
+            raise ValueError(
+                "the calibration is not in the project's cell frame: "
+                "calibrate with the project mandrel first"
+            )
+        tow_file = Path(self.tow_file.text()) if self.tow_file.text() else None
         settings = RecordSettings(
             run_id=self.run_id.text(),
             calibration_folder=cal_folder,
-            tow_file=Path(self.tow_file.text()) if self.tow_file.text() else None,
+            tow_file=None if planned else tow_file,  # a plan run uses its plan
             tow_width_mm=self.tow_width.value(),
             nominal_period_s=self.period.value(),
             processing=dataset.Processing(self.dolp.value(), self.incidence.value()),
+            plan="plan.npz" if planned else None,
+            e1_file="touchdown_e1.npz" if planned else None,
         )
         camera = self.window.camera
         self.recorder = Recorder(
@@ -912,10 +936,13 @@ class ResultsTab(QWidget):
         self._states = {}
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.plotter = None  # the planned path by revolution (plan runs)
         view = QVBoxLayout()
         view.addLayout(top)
         view.addWidget(self.status)
-        view.addWidget(self.canvas, stretch=1)
+        self.view = QHBoxLayout()
+        self.view.addWidget(self.canvas, stretch=2)
+        view.addLayout(self.view, stretch=1)
         layout = QHBoxLayout(self)
         layout.addWidget(self.runs)
         layout.addLayout(view, stretch=1)
@@ -967,6 +994,27 @@ class ResultsTab(QWidget):
         self.figure.clear()
         self.viewer = TowViewer(run_folder, out_folder, fig=self.figure)
         self.canvas.draw_idle()
+        self.show_revolutions()
+
+    def show_revolutions(self):
+        """A plan run's planned path coloured by revolution beside the tow viewer;
+        hidden for a tow-file run."""
+        run, cal = self.viewer.run, self.viewer.cal
+        if run.plan is None:
+            if self.plotter is not None:
+                self.plotter.hide()
+            return
+        from pyvistaqt import QtInteractor
+
+        from digital_thread.planning.viewer_layers import add_revolutions
+
+        if self.plotter is None:
+            self.plotter = QtInteractor(self)
+            self.view.addWidget(self.plotter, stretch=1)
+        self.plotter.clear()
+        add_revolutions(self.plotter, process.planned_path(run, cal))
+        self.plotter.reset_camera()
+        self.plotter.show()
 
 
 class ProcessThread(QThread):
@@ -1178,6 +1226,10 @@ class ImportPage(SessionPage):
         self.r_nonwind = QLineEdit()
         self.nonwind_range = QLineEdit()
         self.mesh_size = spin(5.0, 0.1, 100.0, 2, " mm")
+        self.y_distance = spin(0.0, -10000.0, 10000.0, 1, " mm")
+        self.y_distance.setToolTip(
+            "Cell frame: the axis point's distance from BASE 1's origin along Y"
+        )
         self.tow_width = spin(6.35, 0.01, 100.0, 2, " mm")
         self.tow_thickness = spin(0.25, 0.001, 10.0, 3, " mm")
         self.mu_mandrel = spin(0.2, 0.0, 5.0, 3)
@@ -1194,6 +1246,7 @@ class ImportPage(SessionPage):
             ("Non-wind radius (mm)", self.r_nonwind),
             ("Non-wind axial range", self.nonwind_range),
             ("Mesh size", self.mesh_size),
+            ("Y distance", self.y_distance),
             ("Tow width", self.tow_width),
             ("Tow thickness", self.tow_thickness),
             ("μ mandrel-tow", self.mu_mandrel),
@@ -1212,6 +1265,7 @@ class ImportPage(SessionPage):
             "mandrel.axis_dir": self.axis_dir,
             "mandrel.r_nonwind": self.r_nonwind,
             "mandrel.nonwind_range": self.nonwind_range,
+            "mandrel.y_distance": self.y_distance,
             "tow_width": self.tow_width,
             "tow_thickness": self.tow_thickness,
             "mu": [self.mu_mandrel, self.mu_tow],
@@ -1222,6 +1276,7 @@ class ImportPage(SessionPage):
         self.nonwind_range.editingFinished.connect(self.changed)
         for box in (
             self.mesh_size,
+            self.y_distance,
             self.tow_width,
             self.tow_thickness,
             self.mu_mandrel,
@@ -1257,6 +1312,7 @@ class ImportPage(SessionPage):
         self.r_nonwind.setText(text_of(m.r_nonwind))
         self.nonwind_range.setText(text_of(m.nonwind_range))
         self.mesh_size.setValue(m.mesh_size)
+        self.y_distance.setValue(m.y_distance)
         self.tow_width.setValue(session.material.tow_width)
         self.tow_thickness.setValue(session.material.tow_thickness)
         self.mu_mandrel.setValue(session.material.mu[0])
@@ -1279,6 +1335,7 @@ class ImportPage(SessionPage):
             r_nonwind and r_nonwind[0],
             numbers(self.nonwind_range.text(), "mandrel.nonwind_range", 2),
             self.mesh_size.value(),
+            self.y_distance.value(),
         )
         session.material = Material(
             self.tow_width.value(),
@@ -1924,7 +1981,14 @@ class MainWindow(QMainWindow):
         session = self.session
         if session is None:
             missing = dict.fromkeys(
-                ("surface", "plan", "machine_path", "write_program", "results"),
+                (
+                    "surface",
+                    "plan",
+                    "machine_path",
+                    "write_program",
+                    "record",
+                    "results",
+                ),
                 NO_PROJECT,
             )
             done = [False] * len(STEPS)
@@ -1944,6 +2008,13 @@ class MainWindow(QMainWindow):
             button.setToolTip(
                 "Needs: " + ", ".join(missing[key]) if missing[key] else ""
             )
+        # Recording into the project needs the E1 at touch-down of its plan; the
+        # capture role and recording without a project need nothing of a plan.
+        record = missing["record"] if self.record.project_runs() else []
+        self.record.reference_button.setEnabled(not record)
+        self.record.reference_button.setToolTip(
+            "Needs: " + ", ".join(record) if record else ""
+        )
         self.import_page.inputs.setEnabled(not busy)
         self.plan_page.inputs.setEnabled(not busy)
         if self.share is None:
@@ -2123,6 +2194,8 @@ class MainWindow(QMainWindow):
                 page.job.cancelled = True
                 page.job.wait()
         self.simulate_page.drop_viewer()
+        if self.results.plotter is not None:
+            self.results.plotter.close()
         if self.mirror_thread is not None:
             self.mirror_thread.stop()
         self.grabber.stop()

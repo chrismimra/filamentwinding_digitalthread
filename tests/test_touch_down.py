@@ -47,3 +47,40 @@ def test_mandrel_angle_when_laid():
         on_circle(PATH_DEG), AXIS_POINT, AXIS_DIR, touch_down_deg=180, pin_phase_deg=0
     )
     assert theta == pytest.approx([0, 90, 180, 270, 360, 450])
+
+
+# Revolutions from E1 (P9 ticket 4): the mandrel's rotation since the program start.
+
+
+@pytest.mark.parametrize("sign", [1, -1])  # E1 counts either way (the machine's sign)
+@pytest.mark.parametrize(("touch_down_deg", "pin_phase_deg"), [(180, 0), (37, 12)])
+def test_e1_count_equals_the_model_on_a_helix(sign, touch_down_deg, pin_phase_deg):
+    phi = np.linspace(170.0, -1500.0, 400)  # a helix, later tow at smaller phi
+    points = on_circle(phi)
+    e1 = 25.0 + sign * (phi[0] - phi)  # constant touch-down: E1 follows phi
+
+    k = touch_down.revolution_from_e1(e1, phi[0], touch_down_deg, pin_phase_deg)
+
+    expected = touch_down.revolution_index(
+        points, AXIS_POINT, AXIS_DIR, touch_down_deg, pin_phase_deg
+    )
+    np.testing.assert_array_equal(k, expected)
+    assert k[-1] >= 4
+
+
+def test_e1_steps_back_never_count_a_revolution_twice():
+    # Touch-down at 180, pin at 0, first body angle 180: theta = rotation.
+    e1 = [0.0, 359.8, 360.3, 359.6, 360.4, 700.0, 719.5, 720.2]
+    k = touch_down.revolution_from_e1(e1, 180.0, 180.0, 0.0)
+    assert k.tolist() == [0, 0, 1, 1, 1, 1, 1, 2]
+
+
+def test_e1_counts_the_turns_where_the_touch_down_angle_varies():
+    # A turnaround: the body angle reverses (180, 90, 0, 45, 90) while the mandrel
+    # keeps turning; the constant-angle model stays in revolution 0.
+    phi = [180.0, 90.0, 0.0, 45.0, 90.0, -45.0, -180.0]
+    e1 = [0.0, 90.0, 180.0, 270.0, 360.0, 495.0, 630.0]
+    k = touch_down.revolution_from_e1(e1, phi[0], 180.0, 0.0)
+    assert k.tolist() == [0, 0, 0, 0, 1, 1, 1]
+    model = touch_down.revolution_index(on_circle(phi), AXIS_POINT, AXIS_DIR, 180, 0)
+    assert model.tolist() == [0, 0, 0, 0, 0, 0, 1]

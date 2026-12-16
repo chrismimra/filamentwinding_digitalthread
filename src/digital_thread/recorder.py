@@ -31,6 +31,10 @@ class RecordSettings:
     tow_width_mm: float
     nominal_period_s: float
     processing: dataset.Processing = field(default_factory=dataset.Processing)
+    # A plan run: `plan.npz` and `touchdown_e1.npz` already in the run folder
+    # (`PlanSession.new_run`), named in run.json in place of a tow file.
+    plan: str | None = None
+    e1_file: str | None = None
 
 
 BUNDLE_FOLDER = "calibration"  # the run's copy of its calibration bundle
@@ -52,6 +56,8 @@ class Recorder:
             camera_settings=dict(camera_settings),
             nominal_period_s=settings.nominal_period_s,
             processing=settings.processing,
+            plan=settings.plan,
+            e1_file=settings.e1_file,
         )
         self._reset()
 

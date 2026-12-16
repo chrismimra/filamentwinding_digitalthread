@@ -5,6 +5,8 @@ recorded run folder must follow the frame log rules of section 3 and be
 processable by `process_run` like the committed run.
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -69,6 +71,23 @@ def test_double_trigger_within_half_a_second_is_dropped(cylinder_geometry, tmp_p
     assert (tmp_path / rec_run.tow_file).read_bytes() == (
         run.folder / run.tow_file
     ).read_bytes()
+
+
+def test_a_plan_run_names_its_plan_and_e1_in_place_of_a_tow_file(
+    cylinder_geometry, tmp_path
+):
+    run, cal, _ = cylinder_geometry
+    settings = dataclasses.replace(
+        _settings(run), tow_file=None, plan="plan.npz", e1_file="touchdown_e1.npz"
+    )
+    camera = ReplayCamera(run.folder, [("reference", 0.0)])
+    rec = Recorder(tmp_path, settings, cal, camera.polar_pattern, camera.settings())
+    rec.capture_reference()
+    rec.on_frame(*camera.grab())
+
+    rec_run = dataset.read_run(tmp_path)
+    assert (rec_run.plan, rec_run.e1_file) == ("plan.npz", "touchdown_e1.npz")
+    assert rec_run.tow_file is None
 
 
 def test_pixels_outside_the_crop_polygon_are_zero(cylinder_geometry, tmp_path):

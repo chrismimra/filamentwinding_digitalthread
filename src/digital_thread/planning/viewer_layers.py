@@ -29,6 +29,8 @@ Each slice adds its results to a `viewer.Viewer` through the viewer's public API
 - `add_waypoints` (P6): a waypoint path as `add_path` shows a path, with its
   waypoints as spheres (turnaround waypoints in their own colour) and its
   auxiliary waypoints as hollow spheres.
+- `add_revolutions` (P9): the planned path of a plan run coloured by revolution,
+  on a plain plotter (the Results tab of the app).
 """
 
 from dataclasses import dataclass
@@ -760,3 +762,36 @@ def _spheres(points):
     return pv.PolyData(np.asarray(points, dtype=float)).glyph(
         geom=sphere, scale=False, orient=False
     )
+
+
+# Revolutions (P9) -------------------------------------------------------------
+
+REVOLUTION_COLOURS = ("royalblue", "darkorange", "seagreen", "firebrick", "purple")
+REVOLUTION_BAR = "revolution"
+
+
+def add_revolutions(plotter, planned, name="revolutions"):
+    """The planned path of a plan run (a geometry.PlannedPath) as a line coloured
+    by revolution, one colour per revolution cycling through REVOLUTION_COLOURS,
+    with a scalar bar. A plain plotter (the Results tab has no planning surface);
+    returns the mesh, whose point scalars "revolution" are the revolutions."""
+    points = np.asarray(planned.point, dtype=float)
+    mesh = pv.PolyData(points, lines=_polyline(len(points)))
+    revolution = np.asarray(planned.revolution, dtype=int)
+    mesh.point_data[REVOLUTION_BAR] = revolution
+    high = max(int(revolution.max()), 0) + 1 if len(revolution) else 1
+    plotter.add_mesh(
+        mesh,
+        scalars=REVOLUTION_BAR,
+        cmap=[REVOLUTION_COLOURS[k % len(REVOLUTION_COLOURS)] for k in range(high)],
+        clim=(-0.5, high - 0.5),
+        n_colors=high,
+        line_width=4,
+        name=name,
+        scalar_bar_args={
+            "title": REVOLUTION_BAR,
+            "n_labels": min(high, 10),
+            "fmt": "%.0f",
+        },
+    )
+    return mesh
