@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 from digital_thread import dataset, process, stations
 from digital_thread.app import MainWindow
 from digital_thread.camera import ReplayCamera
+from digital_thread.path_source import TowFileSource
 from digital_thread.recorder import Recorder, RecordSettings
 from digital_thread.station import StationWindow
 
@@ -124,7 +125,7 @@ def test_a_share_outage_delays_but_never_loses_frames(cylinder_geometry, tmp_pat
     settings = RecordSettings(
         run_id="outage",
         calibration_folder=run.calibration_folder,
-        tow_file=run.folder / run.tow_file,
+        path_source=TowFileSource(run.folder / run.tow_file),
         tow_width_mm=run.tow_width_mm,
         nominal_period_s=run.nominal_period_s,
     )
@@ -301,7 +302,7 @@ def test_runs_left_in_the_spool_are_handed_over_at_the_next_start(
     share, spool = tmp_path / "share", tmp_path / "spool"
     stations.ProcessingStation(share)
     camera = ReplayCamera(run.folder)
-    settings = RecordSettings("left_over", run.calibration_folder, None, 6.35, 12.0)
+    settings = RecordSettings("left_over", run.calibration_folder, 6.35, 12.0)
     rec = Recorder(spool / "left_over", settings, cal, camera.polar_pattern, {})
     rec.capture_reference()
     rec.on_frame(*camera.grab())  # then the app closed before the copy

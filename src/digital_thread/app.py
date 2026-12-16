@@ -64,6 +64,12 @@ from digital_thread import (
     stations,
 )
 from digital_thread.camera import BaslerCamera, ReplayCamera
+from digital_thread.path_source import (
+    NoPathSource,
+    PlanSource,
+    TowFileSource,
+    check_frame,
+)
 from digital_thread.pin import GpioPin
 from digital_thread.recorder import Recorder, RecordSettings
 from digital_thread.viewer import TowViewer
@@ -812,6 +818,15 @@ class RecordTab(QWidget):
         self.run_id.setText(run_id)
         return Path(self.window.preview.save_location.text()) / run_id
 
+    def path_source(self):
+        """The project's plan with its current E1, else the tow file (if any)."""
+        plan = self.window.session.plan_source() if self.project_runs() else None
+        if plan is not None:
+            return plan
+        if self.tow_file.text():
+            return TowFileSource(Path(self.tow_file.text()))
+        return NoPathSource()
+
     @reported
     def capture_reference(self):
         cal_folder = Path(self.calibration.text())
@@ -836,22 +851,15 @@ class RecordTab(QWidget):
         store.setValue("calibration", str(cal_folder))
         store.setValue("tow_file", self.tow_file.text())
         store.setValue("period", self.period.value())
-        planned = self.project_runs() and (folder / "plan.npz").is_file()
-        if planned and cal.frame != "cell":  # the plan's E1 needs the cell frame
-            raise ValueError(
-                "the calibration is not in the project's cell frame: "
-                "calibrate with the project mandrel first"
-            )
-        tow_file = Path(self.tow_file.text()) if self.tow_file.text() else None
+        source = self.path_source()
+        check_frame(source, cal)
         settings = RecordSettings(
             run_id=self.run_id.text(),
             calibration_folder=cal_folder,
-            tow_file=None if planned else tow_file,  # a plan run uses its plan
             tow_width_mm=self.tow_width.value(),
             nominal_period_s=self.period.value(),
             processing=dataset.Processing(self.dolp.value(), self.incidence.value()),
-            plan="plan.npz" if planned else None,
-            e1_file="touchdown_e1.npz" if planned else None,
+            path_source=source,
         )
         camera = self.window.camera
         self.recorder = Recorder(
@@ -998,9 +1006,9 @@ class ResultsTab(QWidget):
 
     def show_revolutions(self):
         """A plan run's planned path coloured by revolution beside the tow viewer;
-        hidden for a tow-file run."""
+        hidden for a run without a plan (a tow-file run)."""
         run, cal = self.viewer.run, self.viewer.cal
-        if run.plan is None:
+        if not isinstance(run.path_source, PlanSource):
             if self.plotter is not None:
                 self.plotter.hide()
             return

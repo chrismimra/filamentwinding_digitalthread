@@ -431,6 +431,7 @@ def test_the_e1_at_touch_down_is_written_with_the_program(tmp_path):
     assert nearest.max() < 1e-3  # the program's E1 at its lines' samples
 
     run = session.new_run()  # a run of the plan: processed from its copies
+    session.plan_source().copy_into(run)
     for name in ("plan.npz", "touchdown_e1.npz"):
         assert (run / name).read_bytes() == (tmp_path / name).read_bytes()
     samples = read_plan_samples(
@@ -455,7 +456,7 @@ def test_the_e1_at_touch_down_is_written_with_the_program(tmp_path):
 
     assert session.touchdown_e1() is None
     assert "write the program first" in session.available()["record"][0]
-    assert not any(session.new_run().iterdir())  # no stale plan in a new run
+    assert session.plan_source() is None  # no stale plan in a new run
 
 
 def test_the_e1_file_is_current_only_with_its_program(tmp_path, monkeypatch):

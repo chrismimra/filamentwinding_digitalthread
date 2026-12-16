@@ -12,6 +12,7 @@ import pytest
 
 from digital_thread import dataset, geometry, process
 from digital_thread.camera import ReplayCamera
+from digital_thread.path_source import PlanSource, TowFileSource
 from digital_thread.recorder import Recorder, RecordSettings
 
 
@@ -19,7 +20,7 @@ def _settings(run, run_id="recorded"):
     return RecordSettings(
         run_id=run_id,
         calibration_folder=run.calibration_folder,
-        tow_file=run.folder / run.tow_file,
+        path_source=TowFileSource(run.folder / run.tow_file),
         tow_width_mm=run.tow_width_mm,
         nominal_period_s=run.nominal_period_s,
         processing=run.processing,
@@ -77,15 +78,18 @@ def test_a_plan_run_names_its_plan_and_e1_in_place_of_a_tow_file(
     cylinder_geometry, tmp_path
 ):
     run, cal, _ = cylinder_geometry
-    settings = dataclasses.replace(
-        _settings(run), tow_file=None, plan="plan.npz", e1_file="touchdown_e1.npz"
-    )
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("plan.npz", "touchdown_e1.npz"):
+        (project / name).write_bytes(name.encode())
+    settings = dataclasses.replace(_settings(run), path_source=PlanSource(project))
+    folder = tmp_path / "run"
     camera = ReplayCamera(run.folder, [("reference", 0.0)])
-    rec = Recorder(tmp_path, settings, cal, camera.polar_pattern, camera.settings())
+    rec = Recorder(folder, settings, cal, camera.polar_pattern, camera.settings())
     rec.capture_reference()
     rec.on_frame(*camera.grab())
 
-    rec_run = dataset.read_run(tmp_path)
+    rec_run = dataset.read_run(folder)
     assert (rec_run.plan, rec_run.e1_file) == ("plan.npz", "touchdown_e1.npz")
     assert rec_run.tow_file is None
 

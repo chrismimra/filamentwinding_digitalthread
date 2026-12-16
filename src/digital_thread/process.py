@@ -2,9 +2,9 @@
 
 Command: `uv run python -m digital_thread.process <run_folder> [<out_folder>]`
 
-Package only (no notebook cell). A plan run (P9) takes its planned path from the
-run's plan copy and E1 angles (`dataset.read_plan_samples`, `geometry.plan_path`);
-an older run from its tow file.
+Package only (no notebook cell). The planned path comes from the run's path
+source (`path_source`): a plan run's (P9) plan copy and E1 angles, an older run's
+tow file.
 """
 
 import argparse
@@ -14,7 +14,15 @@ from pathlib import Path
 
 import numpy as np
 
-from digital_thread import conversion, dataset, geometry, mapping, overlay, tow_matching
+from digital_thread import (
+    conversion,
+    dataset,
+    geometry,
+    mapping,
+    overlay,
+    path_source,
+    tow_matching,
+)
 
 CONVENTIONS = {
     "frame": "STEP frame of the mandrel model (origin and axes of the STEP file)",
@@ -42,14 +50,11 @@ def run_geometry(cal, out):
 
 
 def planned_path(run, cal):
-    """The run's planned path: from its plan (revolutions from E1) or its tow file."""
-    if run.plan is not None:
-        return geometry.plan_path(cal, dataset.read_plan_samples(run), run.tow_width_mm)
-    if run.tow_file is None:
-        raise ValueError(f"{run.folder}: the run has neither a plan nor a tow file")
-    return geometry.planned_path(
-        cal, dataset.read_path(run.folder / run.tow_file), run.tow_width_mm
-    )
+    """The run's planned path from its path source; a calibration in the other
+    mandrel frame is refused."""
+    source = run.path_source
+    path_source.check_frame(source, cal)
+    return source.planned_path(cal, run.tow_width_mm)
 
 
 def process_run(run_folder, out_folder=None, progress=None) -> Path:

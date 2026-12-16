@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 from digital_thread import dataset
 from digital_thread.app import MainWindow
 from digital_thread.camera import ReplayCamera
+from digital_thread.path_source import PlanSource
 from digital_thread.planning.session import Mandrel, PlanSession
 
 STEPS = ["Import", "Plan", "Simulate", "Monitor", "Analyse"]
@@ -126,11 +127,10 @@ def test_a_plan_run_refuses_a_step_frame_calibration(window, tmp_path, monkeypat
     tab = win.record
     folder = tmp_path / "runs" / "plan_run"  # a project's new run of a plan
     folder.mkdir(parents=True)
-    (folder / "plan.npz").write_bytes(b"")
     monkeypatch.setattr(tab, "project_runs", lambda: True)
     monkeypatch.setattr(tab, "run_folder", lambda: folder)
+    monkeypatch.setattr(tab, "path_source", lambda: PlanSource(tmp_path))
     tab.calibration.setText(str(run.calibration_folder))  # an old (STEP) bundle
-    assert dataset.read_calibration(run.calibration_folder).frame == "step"
 
     tab.capture_reference()
 
@@ -143,6 +143,7 @@ def test_results_tab_shows_the_tow_viewer(window, processed_committed):
     out, _ = processed_committed("cylinder")
     win.results.open(run.folder, out)
     assert "Revolution 0" in win.results.viewer.text
+    assert win.results.plotter is None  # a tow-file run: no revolution layer
 
 
 def test_calibration_tab_shows_a_live_view(window):

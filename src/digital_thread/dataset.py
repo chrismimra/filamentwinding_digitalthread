@@ -11,7 +11,7 @@ the polarisation maps per frame (`<name>_polarisation.npz`, keys `s0`, `dolp`,
 `aolp`, float32, 1500 x 2048).
 A run of a plan project (P9) holds copies of the plan's `plan.npz` and
 `touchdown_e1.npz` (`run.json`: `plan`, `e1_file`) instead of a tow file; a
-run has a plan or a tow file, never both.
+run has a plan or a tow file, never both: its path source (`path_source`).
 
 Intrinsics refer to the super-pixel image (2048 x 1500), the resolution of
 S0, DoLP and AoLP. The pose maps world (STEP frame, mm) to camera
@@ -157,6 +157,13 @@ class Run:
     def calibration_folder(self) -> Path:
         return (self.folder / self.calibration).resolve()
 
+    @property
+    def path_source(self):
+        """Where the planned path comes from (`path_source.from_fields`)."""
+        from digital_thread.path_source import from_fields
+
+        return from_fields(self.folder, self.plan, self.e1_file, self.tow_file)
+
 
 REPLACE_ATTEMPTS = 20
 
@@ -199,10 +206,7 @@ def read_run(folder) -> Run:
     meta["polar_pattern"] = tuple(meta["polar_pattern"])
     meta["processing"] = Processing(**meta.get("processing", {}))
     run = Run(**meta, folder=folder)
-    if run.plan is not None and run.tow_file is not None:
-        raise ValueError(f"{folder / 'run.json'}: both a plan and a tow file")
-    if (run.plan is None) != (run.e1_file is None):
-        raise ValueError(f"{folder / 'run.json'}: a plan needs its E1 file and back")
+    run.path_source  # noqa: B018 - refuses invalid path fields
     return run
 
 
@@ -439,15 +443,22 @@ class PlanSamples:
 def read_plan_samples(run: Run) -> PlanSamples:
     """The plan samples of a plan run: points (`path_points`), ply and circuit
     (plies plan) from `plan.npz`, E1 from `touchdown_e1.npz`."""
-    with np.load(run.folder / run.plan) as data:
+    return plan_samples(run.folder / run.plan, run.folder / run.e1_file)
+
+
+def plan_samples(plan_file, e1_file) -> PlanSamples:
+    """The plan samples of a plan file and its E1 file."""
+    with np.load(plan_file) as data:
         point = np.asarray(data["path_points"], dtype=float)
         none = np.full(len(point), -1)
         ply = data["ply"].astype(int) if "ply" in data.files else none
         circuit = data["circuit"].astype(int) if "circuit" in data.files else none
-    with np.load(run.folder / run.e1_file) as data:
+    with np.load(e1_file) as data:
         e1 = np.asarray(data["e1"], dtype=float)
     if len(e1) != len(point):
-        raise ValueError(f"{run.e1_file}: {len(e1)} E1 values for {len(point)} samples")
+        raise ValueError(
+            f"{Path(e1_file).name}: {len(e1)} E1 values for {len(point)} samples"
+        )
     return PlanSamples(point, ply, circuit, e1)
 
 

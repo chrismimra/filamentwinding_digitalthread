@@ -480,19 +480,23 @@ class PlanSession:
     # Runs -------------------------------------------------------------------------
 
     def new_run(self) -> Path:
-        """A new run folder `runs/<date-time>/` of the plan folder; with a plan and
-        its current E1 at touch-down, it holds copies of `plan.npz` and
-        `touchdown_e1.npz` (the run is processed from them), else it is empty."""
+        """A new, empty run folder `runs/<date-time>/` of the plan folder."""
         base = self.folder / "runs" / datetime.now().strftime(RUN_NAME)
         run, n = base, 1
         while run.exists():
             n += 1
             run = base.with_name(f"{base.name}_{n}")
         run.mkdir(parents=True)
-        if self.touchdown_e1() is not None:
-            for name in ("plan.npz", TOUCHDOWN):
-                shutil.copyfile(self.folder / name, run / name)
         return run
+
+    def plan_source(self):
+        """The path source of a run of the plan: `plan.npz` with its current E1 at
+        touch-down (the recorder copies both into the run), else None."""
+        if self.touchdown_e1() is None:
+            return None
+        from digital_thread.path_source import PlanSource
+
+        return PlanSource(self.folder, "plan.npz", TOUCHDOWN)
 
     def runs(self) -> list:
         """The run folders of the plan folder, oldest first."""

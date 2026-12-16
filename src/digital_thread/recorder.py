@@ -21,20 +21,18 @@ from pathlib import Path
 import numpy as np
 
 from digital_thread import dataset, geometry
+from digital_thread.path_source import NoPathSource, PathSource
 
 
 @dataclass
 class RecordSettings:
     run_id: str
     calibration_folder: Path
-    tow_file: Path | None
     tow_width_mm: float
     nominal_period_s: float
     processing: dataset.Processing = field(default_factory=dataset.Processing)
-    # A plan run: `plan.npz` and `touchdown_e1.npz` already in the run folder
-    # (`PlanSession.new_run`), named in run.json in place of a tow file.
-    plan: str | None = None
-    e1_file: str | None = None
+    # Copied into the run folder with the reference (a plan or a tow file).
+    path_source: PathSource = field(default_factory=NoPathSource)
 
 
 BUNDLE_FOLDER = "calibration"  # the run's copy of its calibration bundle
@@ -50,14 +48,12 @@ class Recorder:
         self.run = dataset.Run(
             run_id=settings.run_id,
             calibration=BUNDLE_FOLDER,
-            tow_file=Path(settings.tow_file).name if settings.tow_file else None,
+            tow_file=None,  # the path source's fields, set with the reference
             tow_width_mm=settings.tow_width_mm,
             polar_pattern=tuple(polar_pattern),
             camera_settings=dict(camera_settings),
             nominal_period_s=settings.nominal_period_s,
             processing=settings.processing,
-            plan=settings.plan,
-            e1_file=settings.e1_file,
         )
         self._reset()
 
@@ -95,8 +91,9 @@ class Recorder:
                 self.folder / BUNDLE_FOLDER,
                 dirs_exist_ok=True,  # a new reference in the same run
             )
-            if self.settings.tow_file:
-                shutil.copyfile(self.settings.tow_file, self.folder / self.run.tow_file)
+            fields = self.settings.path_source.copy_into(self.folder)
+            for name, value in fields.items():
+                setattr(self.run, name, value)
             self._t_ref = timestamp_s
             self._save("reference", raw, 0.0)
             self.state = "ready"

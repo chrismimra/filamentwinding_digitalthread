@@ -106,16 +106,22 @@ def test_viewer_steps_through_all_revolutions(processed):
 # Runs processed from the plan (P9 ticket 4) -------------------------------------------
 
 
+def _cell(cal):
+    """The calibration as one of a project's mandrel in the cell frame."""
+    return dataclasses.replace(cal, frame="cell")
+
+
 def _plan_run(run, folder, extra_e1=0.0):
     """The committed cylinder run as a plan run: its tow file as the plan samples
     (one ply, a circuit per 120 samples) with the E1 of a constant touch-down
     angle (E1 = -(phi_0 - phi), the machine's sign), frames and calibration
-    referred to by absolute paths. extra_e1 (deg, per sample) is added to E1:
+    referred to by absolute paths, a copy of the calibration in the cell frame. extra_e1 (deg, per sample) is added to E1:
     mandrel turns the touch-down model does not see."""
     points = dataset.read_path(run.folder / run.tow_file)
     cal = dataset.read_calibration(run.calibration_folder)
     phi = touch_down.body_angle(points, cal.axis_point, cal.axis_dir)
     folder.mkdir(parents=True, exist_ok=True)
+    dataset.write_calibration(folder / "calibration", _cell(cal))
     np.savez(
         folder / "plan.npz",
         path_points=points,
@@ -129,7 +135,7 @@ def _plan_run(run, folder, extra_e1=0.0):
     ]
     plan_run = dataclasses.replace(
         run,
-        calibration=str(run.calibration_folder),
+        calibration="calibration",
         tow_file=None,
         plan="plan.npz",
         e1_file="touchdown_e1.npz",
@@ -149,7 +155,7 @@ def test_a_plan_path_with_constant_touch_down_equals_the_tow_file_path(
         cal, dataset.read_path(run.folder / run.tow_file), run.tow_width_mm
     )
 
-    planned = process.planned_path(plan_run, cal)
+    planned = process.planned_path(plan_run, _cell(cal))
 
     np.testing.assert_array_equal(planned.point, from_file.point)
     np.testing.assert_array_equal(planned.revolution, from_file.revolution)
@@ -176,7 +182,7 @@ def test_a_plan_run_gives_the_tow_table_of_its_tow_file(
     assert meta["plan"] == "plan.npz" and meta["tow_file"] is None
     # ply and circuit from the plan (P9 ticket 5): those of the revolution's points
     # and -1 from the tow file; everything else equal
-    planned = process.planned_path(plan_run, cal)
+    planned = process.planned_path(plan_run, _cell(cal))
     for row in rows:
         circuits = planned.circuit[planned.revolution == row["revolution"]]
         assert row.pop("ply") == 0
@@ -200,7 +206,7 @@ def test_a_plan_run_counts_revolutions_from_e1_where_the_touch_down_angle_varies
     extra = -180.0 * np.clip((np.arange(n) - n // 2) / 20, 0.0, 1.0)
     plan_run = _plan_run(run, tmp_path / "run", extra)
 
-    planned = process.planned_path(plan_run, cal)
+    planned = process.planned_path(plan_run, _cell(cal))
 
     # Known counts: E1 along the polyline at every PATH_STEP_MM (all samples kept).
     length = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
@@ -243,7 +249,7 @@ def test_the_revolution_layer_colours_the_planned_path_by_revolution(
     from digital_thread.planning.viewer_layers import add_revolutions
 
     run, cal, _ = cylinder_geometry
-    planned = process.planned_path(_plan_run(run, tmp_path / "run"), cal)
+    planned = process.planned_path(_plan_run(run, tmp_path / "run"), _cell(cal))
     plotter = pv.Plotter(off_screen=True)
 
     mesh = add_revolutions(plotter, planned)
